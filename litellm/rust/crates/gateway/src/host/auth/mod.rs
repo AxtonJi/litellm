@@ -552,7 +552,7 @@ impl AuthHost for NativeAuthHost {
     /// read here, whether or not the key's owner has a membership that sets its own.
     async fn key_team(&self, team_id: &str) -> Result<Option<KeyTeam<TeamRecord>>, Error> {
         let store = self.store("key_team")?;
-        let read = store.team(team_id).await;
+        let read = Box::pin(store.team(team_id)).await;
         let Some(team) = unless_failed(read, "key_team")? else {
             return declined("team_id");
         };
@@ -561,7 +561,7 @@ impl AuthHost for NativeAuthHost {
             member_budget_id,
         } = affiliation::team(&team).or_else(declined)?;
         let default_budget = match member_budget_id {
-            Some(budget_id) => Box::pin(member_default_budget(store, &budget_id)).await?,
+            Some(budget_id) => member_default_budget(store, &budget_id).await?,
             None => affiliation::BudgetRow::default(),
         };
         Ok(Some(KeyTeam {
