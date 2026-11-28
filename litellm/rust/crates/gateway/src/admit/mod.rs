@@ -209,6 +209,15 @@ impl Admit {
         }
     }
 
+    pub(crate) fn budget_rollover(&self) -> bool {
+        self.config
+            .litellm_settings
+            .additional_fields
+            .get("budget_rollover")
+            .and_then(litellm_config::Value::as_bool)
+            == Some(true)
+    }
+
     /// A caller whose model lists do not reach the model it asks for goes to Python, which
     /// answers the refusal itself. The native route asks the same question of the same router,
     /// and the auth core answers both.
