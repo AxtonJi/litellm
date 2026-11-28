@@ -15,3 +15,4 @@ SELECT object_permission_id,
        NULLIF(mcp_auth_profiles, '{}'::jsonb) AS "mcp_auth_profiles?: RawJson"
 FROM "LiteLLM_ObjectPermissionTable"
 WHERE object_permission_id = $1
+
