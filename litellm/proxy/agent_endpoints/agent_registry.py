@@ -11,6 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
@@ -421,6 +422,14 @@ class GrantMigrationResult(NamedTuple):
     missed: int
 
 
+def _readable_agent(db_agent: Mapping[str, object]) -> AgentResponse | None:
+    try:
+        return AgentResponse.model_validate(db_agent)
+    except ValidationError:
+        verbose_proxy_logger.warning("Skipping agent %s that this version cannot read", db_agent.get("agent_id"))
+        return None
+
+
 class AgentRegistry:
     def __init__(self):
         self.agent_list: list[AgentResponse] = []
@@ -463,16 +472,21 @@ class AgentRegistry:
     def stable_agent_id(self, agent_id: str) -> str:
         return self.config_agent_legacy_ids.get(agent_id, agent_id)
 
-    def load_agents_from_config(self, agent_config: Sequence[AgentConfig] | None = None):
+    def load_agents_from_config(
+        self,
+        agent_config: Sequence[AgentConfig] | None = None,
+        *,
+        reserved_names: frozenset[str] = frozenset(),
+    ):
         """
         Register the agents declared in config.yaml and remember them for later rebuilds.
 
-        A config entry is skipped when its ``agent_name`` is already registered, so a
-        database record always wins over a config entry that reuses its name and the
-        registry never holds two agents under one name. Enforcing that here rather than
-        in the caller keeps the guarantee independent of the order the two sources load
-        in. Passing ``None`` leaves the remembered agents untouched; passing an empty
-        sequence clears them.
+        A config entry is skipped when its ``agent_name`` is already registered or reserved
+        by a database row, so a database record always wins over a config entry that reuses
+        its name and the registry never holds two agents under one name. Enforcing that here
+        rather than in the caller keeps the guarantee independent of the order the two
+        sources load in. Passing ``None`` leaves the remembered agents untouched; passing an
+        empty sequence clears them.
         """
         if agent_config is None:
             return
@@ -496,7 +510,7 @@ class AgentRegistry:
             if not all([agent_name, agent_card_params]):
                 continue
 
-            if any(agent.agent_name == agent_name for agent in self.agent_list):
+            if agent_name in reserved_names or any(agent.agent_name == agent_name for agent in self.agent_list):
                 continue
 
             # create a stable hash id for config item
@@ -524,14 +538,19 @@ class AgentRegistry:
         """
         self.reset_agent_list()
 
-        if db_agents:
-            for db_agent in db_agents:
-                if not isinstance(db_agent, dict):
-                    raise ValueError("db_agents must be a list of dictionaries")
+        for db_agent in db_agents or ():
+            if not isinstance(db_agent, dict):
+                raise ValueError("db_agents must be a list of dictionaries")
+            if (readable := _readable_agent(db_agent)) is not None:
+                self.register_agent(agent_config=readable)
 
-                self.register_agent(agent_config=AgentResponse.model_validate(db_agent))
-
-        self.load_agents_from_config(agent_config if agent_config is not None else self.config_agents)
+        reserved_names: Final[frozenset[str]] = frozenset(
+            db_name for db_agent in db_agents or () if isinstance((db_name := db_agent.get("agent_name")), str)
+        )
+        self.load_agents_from_config(
+            agent_config if agent_config is not None else self.config_agents,
+            reserved_names=reserved_names,
+        )
         return self.agent_list
 
     async def migrate_legacy_grant_ids(
