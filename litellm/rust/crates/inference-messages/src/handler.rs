@@ -173,15 +173,22 @@ pub(super) async fn execute(
     )
     .boxed()
     .await?;
-    let cache = CallCache::<Messages>::from_wire(
+    let cache = CallCache::<Messages>::built(
         route
             .cache
             .as_ref()
             .filter(|_| caller_keyed || request.cacheable()),
         context.cache,
-        &request.identity,
-        &request.wire,
-    );
+        || {
+            let body = request.wire.value()?;
+            Ok::<_, Error>(CacheRequest::sent(
+                request.identity.clone(),
+                &request.wire.url,
+                &request.wire.headers,
+                &body,
+            ))
+        },
+    )?;
     let identity = request.identity.clone();
     let pricing = route
         .pricing
@@ -456,11 +463,12 @@ async fn send_recovering(
     context: &CallContext<'_, impl Interceptors<Error>>,
 ) -> Result<(Upstream, Bytes), Error> {
     let config = request.provider.config();
-    let mut body = std::borrow::Cow::Borrowed(&request.wire.body);
+    let mut rewritten: Option<Value> = None;
+    let mut sent_body = request.wire.body.clone();
     let mut attempt = 1;
     let mut recovered: Vec<(u16, String)> = Vec::new();
     loop {
-        log_request_body(request.provider.as_str(), request.stream, &body);
+        log_request_body(request.provider.as_str(), request.stream, &sent_body);
         if let Some(value) = &request.unencodable_request_header {
             return Err(Error::transport(UnencodableHeader::Sent(value.clone())));
         }
@@ -484,7 +492,6 @@ async fn send_recovering(
             headers: request.wire.headers.clone(),
             signer: request.signer.clone(),
         };
-        let sent_body = raw_leaf_body(&body)?;
         let response = match transport {
             None => Upstream::Native(
                 send(
@@ -541,6 +548,10 @@ async fn send_recovering(
             }
             hosted @ Upstream::Hosted(_) => return Ok((hosted, sent_body)),
         };
+        let body = match &rewritten {
+            Some(body) => std::borrow::Cow::Borrowed(body),
+            None => request.wire.value()?,
+        };
         if let Some(fallback) = request.native_output_fallback.as_ref().filter(|_| {
             config.retries_without_native_output(
                 failure.status,
@@ -551,7 +562,8 @@ async fn send_recovering(
         }) {
             let rebuilt = fallback.body(config)?;
             let replayed = replayed_recoveries(config, rebuilt, &recovered, request);
-            body = std::borrow::Cow::Owned(replayed.body.clone());
+            sent_body = raw_leaf_body(&replayed.body)?;
+            rewritten = Some(replayed.body.clone());
             context.provider_request_retried(replayed).await?;
             continue;
         }
@@ -573,7 +585,8 @@ async fn send_recovering(
         tracing::debug!(
             "Anthropic /v1/messages: retrying after a recoverable HTTP error (attempt {attempt}/{MESSAGES_HTTP_ERROR_ATTEMPTS})."
         );
-        body = std::borrow::Cow::Owned(retried.body.clone());
+        sent_body = raw_leaf_body(&retried.body)?;
+        rewritten = Some(retried.body.clone());
         context.provider_request_retried(retried).await?;
     }
 }
@@ -901,8 +914,15 @@ fn decoded_chunks(
         .boxed()
 }
 
-fn log_request_body(provider: &str, stream: bool, body: &serde_json::Value) {
-    tracing::debug!(provider, stream, body = %without_mcp_tokens(body), "provider request");
+fn log_request_body(provider: &str, stream: bool, body: &[u8]) {
+    tracing::debug!(provider, stream, body = %logged_body(body), "provider request");
+}
+
+fn logged_body(body: &[u8]) -> String {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(body) => without_mcp_tokens(&body).to_string(),
+        Err(_) => REDACTED.to_owned(),
+    }
 }
 
 fn without_mcp_tokens(body: &Value) -> std::borrow::Cow<'_, Value> {

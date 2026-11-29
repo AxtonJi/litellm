@@ -12,7 +12,9 @@ use litellm_llms_types::{
 };
 use serde_json::{Map, Value};
 
-use crate::base_llm::messages::mid_conversation_system::{is_system_role_message, message_role};
+use crate::base_llm::messages::mid_conversation_system::{
+    is_system_role_message, is_system_turn, message_role,
+};
 
 const ASSISTANT_ROLE: &str = "assistant";
 const SYSTEM_ROLE: &str = "system";
@@ -188,6 +190,9 @@ fn stripped_system_messages(
     messages: Vec<Recognized<Message>>,
     active: &BetaSet,
 ) -> (Vec<Recognized<Message>>, BTreeSet<GatedField>) {
+    if !messages.iter().any(is_system_turn) {
+        return (messages, BTreeSet::new());
+    }
     let stripped: Vec<(Option<Recognized<Message>>, Vec<GatedField>)> = messages
         .iter()
         .cloned()
