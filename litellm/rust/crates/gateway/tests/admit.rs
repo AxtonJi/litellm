@@ -343,6 +343,7 @@ impl Sent {
 #[case::virtual_key_token_limits("virtual_key_token_limits")]
 #[case::dynamic_rate_limiter("dynamic_rate_limiter")]
 #[case::dynamic_rate_limiter_borrowing("dynamic_rate_limiter_borrowing")]
+#[case::deployment_pricing("deployment_pricing")]
 #[case::messages_settings("messages_settings")]
 #[case::request_timeout_float_refuses("request_timeout_float_refuses")]
 #[case::request_timeout_beside_router_timeout("request_timeout_beside_router_timeout")]
@@ -387,6 +388,7 @@ impl Sent {
 #[case::jwt_user_claim("jwt_user_claim")]
 #[case::jwt_user_id_upsert("jwt_user_id_upsert")]
 #[case::jwt_user_id_upsert_with_defaults("jwt_user_id_upsert_with_defaults")]
+#[case::model_info_mode("model_info_mode")]
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
     litellm_gateway::install_crypto_provider();
@@ -552,7 +554,10 @@ general_settings:
     assert_eq!(
         (before, after),
         (
-            Ok(()),
+            Err(
+                "unpriced model_list.litellm_params.model anthropic/claude-installed-latest"
+                    .to_owned()
+            ),
             Err("model_list.litellm_params.model alias claude-installed-latest".to_owned())
         )
     );
