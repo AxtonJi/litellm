@@ -44,7 +44,7 @@ const FULL_ROW: &str = concat!(
     r#""mcp_access_groups":["group"],"mcp_tool_permissions":{"server": ["tool"]},"#,
     r#""vector_stores":["store"],"agents":["agent"],"agent_access_groups":["agents"],"#,
     r#""models":["claude"],"blocked_tools":["shell"],"mcp_toolsets":["toolset"],"#,
-    r#""search_tools":["search"],"mcp_tool_search_enabled":true,"skills":["skill"]},"#,
+    r#""search_tools":["search"],"mcp_tool_search_enabled":true,"skills":["skill"],"apps":["app"]},"#,
     r#""blocked":true}"#,
 );
 const FULL_ENTRY: &str = concat!(
