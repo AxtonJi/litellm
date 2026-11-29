@@ -92,8 +92,14 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
             "proxy_header",
             headers.keys().map(|name| name.as_str()).any(|name| {
                 name.starts_with("x-litellm-")
-                    && ![CALL_ID, TEAM_HEADER, CUSTOMER_ORG, CUSTOMER_MEMBER, CUSTOMER_TEAM]
-                        .contains(&name)
+                    && ![
+                        CALL_ID,
+                        TEAM_HEADER,
+                        CUSTOMER_ORG,
+                        CUSTOMER_MEMBER,
+                        CUSTOMER_TEAM,
+                    ]
+                    .contains(&name)
             }),
         ),
         (

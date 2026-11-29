@@ -133,19 +133,17 @@ pub(crate) fn counters(
             .map(|user| &user.record)
     };
     let user = stored_user().filter(|_| !is_team_key || settings.apply_user_budget_to_team_keys);
-    let member = team
-        .zip(stored_user())
-        .and_then(|(team, user)| {
-            planned(
-                SpendCounter::TeamMember {
-                    user_id: user.user_id.clone(),
-                    team_id: team.team_id.clone(),
-                },
-                "TeamMember",
-                format!("{}:{}", user.user_id, team.team_id),
-                member_budget(holder.membership(), team.member_max_budget, now),
-            )
-        });
+    let member = team.zip(stored_user()).and_then(|(team, user)| {
+        planned(
+            SpendCounter::TeamMember {
+                user_id: user.user_id.clone(),
+                team_id: team.team_id.clone(),
+            },
+            "TeamMember",
+            format!("{}:{}", user.user_id, team.team_id),
+            member_budget(holder.membership(), team.member_max_budget, now),
+        )
+    });
     [
         key.zip(token).and_then(|(key, token)| {
             planned(
@@ -550,9 +548,9 @@ mod tests {
         #[case] expected: Option<f64>,
     ) {
         let mut owner = user(base);
-        owner.rollover_max_budget = ceiling;
-        owner.budget_duration = duration.map(str::to_owned);
-        owner.rollover_credit = credit;
+        owner.record.rollover_max_budget = ceiling;
+        owner.record.budget_duration = duration.map(str::to_owned);
+        owner.record.rollover_credit = credit;
         let identity = caller(Holder::User(Named::Stored(owner)), EndUserRecord::default());
         let owned = planned(&identity, Settings::default())
             .into_iter()

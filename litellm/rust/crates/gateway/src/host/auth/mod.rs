@@ -1443,7 +1443,7 @@ mod tests {
         let Some(Named::Stored(owner)) = caller.affiliation.holder.user() else {
             panic!("the key holds no owner row");
         };
-        assert_eq!(unserved_user(owner), None);
+        assert_eq!(unserved_user(&owner.record), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

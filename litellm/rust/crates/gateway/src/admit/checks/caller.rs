@@ -100,8 +100,7 @@ fn charged(holder: &Holder<NativeRows>) -> Option<&'static str> {
 fn unserved_held(holder: &Holder<NativeRows>) -> Option<&'static str> {
     let team = holder.team();
     let user = holder.user().and_then(Named::stored);
-    team
-        .and_then(unserved_team_column)
+    team.and_then(unserved_team_column)
         .or_else(|| user.and_then(|user| unserved_user(&user.record)))
         .or_else(|| holder.membership().and_then(unserved_membership))
         .or_else(|| match (team, user) {

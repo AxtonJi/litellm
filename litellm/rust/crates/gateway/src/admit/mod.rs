@@ -23,7 +23,7 @@ use litellm_router_core::{
     Router,
     registry::{DeploymentFilter, ResolveScope},
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::{
     AppState, Gateway, McpServers, StoredConfig,
@@ -297,8 +297,8 @@ impl Admit {
             return Ok(None);
         }
         let key_targets = match &caller.credential {
-            Credential::Key { key } => key.budget_fallbacks(model),
-            Credential::MasterKey => &[],
+            Credential::Key { key, .. } => key.budget_fallbacks(model),
+            Credential::MasterKey | Credential::Jwt { .. } => &[],
         };
         let registry = self.router.registry();
         let member_targets = model_budget::member_entries(&caller.affiliation.holder)
@@ -364,7 +364,7 @@ impl Admit {
             rewritten.insert("model".to_owned(), Value::from(selected));
             if let Some(reason) = checks::BODY
                 .iter()
-                .find_map(|check| check(self, &rewritten))
+                .find_map(|check| check(self, &rewritten, caller))
             {
                 return Err(reason);
             }
@@ -408,7 +408,9 @@ impl Admit {
     /// search. One unpriced deployment anywhere in the group or its fallbacks sends the whole
     /// call to Python on purpose, since that is the safe direction for budgets.
     fn unpriced(&self, caller: &Authenticated<NativeRows>, fields: &Fields) -> Option<Reason> {
-        if budgets::counters(caller, budgets::Settings::default()).is_empty() {
+        if budgets::counters(caller, budgets::Settings::default(), jiff::Timestamp::now())
+            .is_empty()
+        {
             return None;
         }
         if let Some(unpriced) = litellm_inference_messages::unpriced(fields) {
@@ -455,8 +457,8 @@ impl Admit {
             EndUsers::Unread => return Err(Reason::new(Refused::Body, "end_user")),
         };
         let key_default = match &caller.credential {
-            Credential::Key { key } => key.end_user_budget_id(),
-            Credential::MasterKey => None,
+            Credential::Key { key, .. } => key.end_user_budget_id(),
+            Credential::MasterKey | Credential::Jwt { .. } => None,
         };
         let proxy_default = self
             .config
@@ -606,7 +608,8 @@ impl Admit {
                 };
                 match self.with_end_user(caller, &fields).await {
                     Ok(caller) => {
-                        if let Some(reason) = token_estimate(&caller, parts.uri.path(), &mut fields) {
+                        if let Some(reason) = token_estimate(&caller, parts.uri.path(), &mut fields)
+                        {
                             return Err(refused(parts, body, reason));
                         }
                         match Box::pin(self.budget_fallback(&caller, &fields, parts.uri.path()))
