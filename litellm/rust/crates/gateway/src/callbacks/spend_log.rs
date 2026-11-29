@@ -83,6 +83,7 @@ pub struct SpendLog {
     budgets: Arc<Budgets>,
     /// The rows a cold spend counter is seeded from.
     rows: Arc<Rows>,
+    pub(crate) repository: SpendLogRepository,
 }
 
 impl SpendLog {
@@ -96,10 +97,8 @@ impl SpendLog {
         auth_cache: Arc<AuthCache>,
     ) -> Self {
         let settings = settings(environment);
-        let store = PgLedgerStore::new(
-            SpendLogRepository::new(database.clone()),
-            settings.transaction_timeout,
-        );
+        let repository = SpendLogRepository::new(database.clone());
+        let store = PgLedgerStore::new(repository.clone(), settings.transaction_timeout);
         let interval = environment
             .proxy_batch_write_at
             .map_or(BATCH_WRITE_AT, Duration::from_secs);
@@ -121,6 +120,7 @@ impl SpendLog {
             host: Arc::new(RustSpendLogHost::new(Some(rows.clone()), Some(auth_cache))),
             budgets,
             rows,
+            repository,
         }
     }
 
