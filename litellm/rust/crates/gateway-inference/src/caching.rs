@@ -4,9 +4,12 @@ use litellm_cache_response::{CacheOptions, CachePolicy, CacheScope};
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{Caller, Credential, Rows, StoredKey, Token};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use crate::BodyError;
+use crate::{BodyError, ClientBody};
+
+/// The body keys that set a call's caching, which the provider is never sent.
+const CACHE_CONTROLS: [&str; 2] = ["cache", "caching"];
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -20,7 +23,7 @@ struct Controls {
     max_age: Option<f64>,
 }
 
-type Prepared = (Map<String, Value>, CacheOptions);
+type Prepared = (ClientBody, CacheOptions);
 
 /// Whose answers a cached answer may be served to. A key is named by the hash its row is stored
 /// under, so every credential that stands for one key shares its answers. A JWT that acts as
@@ -39,13 +42,14 @@ fn scope<R: Rows<Key: StoredKey>>(caller: &Caller<R>) -> String {
 
 pub(crate) fn prepare<R: Rows<Key: StoredKey>>(
     identity: &Authenticated<R>,
-    body: Map<String, Value>,
+    mut body: ClientBody,
 ) -> Result<Prepared, BodyError> {
-    let controls: Controls = match body.get("cache").filter(|value| !value.is_null()) {
+    let fields = body.fields();
+    let controls: Controls = match fields.get("cache").filter(|value| !value.is_null()) {
         Some(value) => serde_json::from_value(value.clone()).map_err(BodyError::CacheControls)?,
         None => Controls::default(),
     };
-    let caching: Option<bool> = body
+    let caching: Option<bool> = fields
         .get("caching")
         .filter(|value| !value.is_null())
         .map(|value| serde_json::from_value(value.clone()))
@@ -61,12 +65,11 @@ pub(crate) fn prepare<R: Rows<Key: StoredKey>>(
         },
         scope: CacheScope::Isolated(scope(identity)),
     };
-    Ok((
-        body.into_iter()
-            .filter(|(name, _)| !matches!(name.as_str(), "cache" | "caching"))
-            .collect(),
-        options,
-    ))
+    if CACHE_CONTROLS.iter().any(|name| fields.contains_key(*name)) {
+        let fields = body.fields_mut();
+        fields.retain(|name, _| !CACHE_CONTROLS.contains(&name.as_str()));
+    }
+    Ok((body, options))
 }
 
 fn duration(seconds: f64) -> Result<Duration, BodyError> {

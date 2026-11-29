@@ -348,7 +348,11 @@ mod tests {
             ..context()
         };
         let logged = super::super::scope(super::super::CallRecord::new(), async {
-            super::super::write(|entries| entries.logged_request.attempted(&body, &[], false, 64));
+            super::super::write(|entries| {
+                entries
+                    .logged_request
+                    .attempted(&body, None, &[], false, 64)
+            });
             let _ = super::super::attempt(&test_deployment("d1"), async {
                 Interceptors::<()>::before_provider_request(&Recorder, wire(), sent)
                     .await

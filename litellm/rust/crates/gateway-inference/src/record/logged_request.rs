@@ -5,6 +5,8 @@ use litellm_llms_types::formats::messages::MessagesOptionalParams;
 use litellm_standard_logging::{messages_model_parameters, truncate_base64, with_system_prompt};
 use serde_json::{Map, Value};
 
+use crate::ClientBody;
+
 /// The named params of Python's `anthropic_messages_handler`, in its signature's order, which
 /// `locals()` lists them in ahead of the call's other kwargs.
 const NAMED_PARAMS: [&str; 12] = [
@@ -33,10 +35,9 @@ const GATED_PARAMS: [&str; 5] = ["speed", "service_tier", "temperature", "top_p"
 /// The request as the standard logging payload logs it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LoggedRequest {
-    /// The payload's `messages`, long base64 payloads cut: the attempt's messages with its
-    /// `system` prompt in front, or the client's messages as sent for a call refused before its
-    /// first attempt.
-    pub messages: Value,
+    messages: LoggedMessages,
+    /// No callback of the call reads its payload, so its messages are not kept.
+    messages_unread: bool,
     /// The payload's `model_parameters`: the attempt's optional params less the prompt ones, or
     /// the client's `stream` alone for a call refused before its first attempt.
     pub model_parameters: Map<String, Value>,
@@ -44,7 +45,67 @@ pub struct LoggedRequest {
     pub requester_metadata: Option<Map<String, Value>>,
 }
 
+/// What the payload's `messages` are read from when it is built, so the call holds no copy of
+/// them of its own.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum LoggedMessages {
+    #[default]
+    None,
+    Read {
+        from: MessagesSource,
+        /// The `system` prompt put in front of them.
+        system: Option<Value>,
+        max_base64_length: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum MessagesSource {
+    /// The `messages` of the client's body, which the call already holds.
+    Client(ClientBody),
+    /// Messages an attempt sends in place of the client's.
+    Own(Value),
+}
+
 impl LoggedRequest {
+    /// The payload's `messages`, long base64 payloads cut: the attempt's messages with its
+    /// `system` prompt in front, or the client's messages as sent for a call refused before its
+    /// first attempt.
+    pub fn messages(&self) -> Value {
+        let LoggedMessages::Read {
+            from,
+            system,
+            max_base64_length,
+        } = &self.messages
+        else {
+            return Value::Null;
+        };
+        let messages = match from {
+            MessagesSource::Client(body) => body.fields().get("messages"),
+            MessagesSource::Own(messages) => Some(messages),
+        };
+        truncate_base64(
+            with_system_prompt(messages.cloned().unwrap_or(Value::Null), system.as_ref()),
+            *max_base64_length,
+        )
+    }
+
+    /// No callback of the call reads its payload, so what its messages are read from is let go.
+    pub fn unread(&mut self) {
+        self.messages_unread = true;
+        self.messages = LoggedMessages::None;
+    }
+
+    fn read(&mut self, from: MessagesSource, system: Option<Value>, max_base64_length: usize) {
+        if !self.messages_unread {
+            self.messages = LoggedMessages::Read {
+                from,
+                system,
+                max_base64_length,
+            };
+        }
+    }
+
     /// Reads what Python's proxy takes of the request before any hook changes it.
     /// `requester_metadata` is the snapshot `add_litellm_data_to_request` keeps of a `metadata`
     /// object.
@@ -55,36 +116,41 @@ impl LoggedRequest {
     /// without its `system` prompt, which never reaches the logged kwargs, and the optional params
     /// are the body's `stream` when it sends one. An attempt overwrites both. A base64 payload
     /// longer than `max_base64_length` is cut, none when it is 0.
-    pub fn sent(&mut self, body: &Map<String, Value>, max_base64_length: usize) {
-        self.messages = truncate_base64(
-            body.get("messages").cloned().unwrap_or(Value::Null),
+    pub fn sent(&mut self, body: &ClientBody, max_base64_length: usize) {
+        self.read(
+            MessagesSource::Client(body.clone()),
+            None,
             max_base64_length,
         );
+        let fields = body.fields();
         self.model_parameters = messages_model_parameters(
-            body.get("stream")
+            fields
+                .get("stream")
                 .map(|stream| ("stream".to_owned(), stream.clone()))
                 .into_iter()
                 .collect(),
         );
-        self.requester_metadata = body.get("metadata").and_then(Value::as_object).cloned();
+        self.requester_metadata = fields.get("metadata").and_then(Value::as_object).cloned();
     }
 
-    /// Reads the messages and optional params of the body an attempt sends, `drops` naming the
-    /// call's `additional_drop_params`. Each attempt overwrites the last, as each of Python's
-    /// `update_from_kwargs` does.
+    /// Reads the messages and optional params of the `body` an attempt sends, `drops` naming the
+    /// call's `additional_drop_params`. `client` is the client's body when the attempt sends its
+    /// messages. Each attempt overwrites the last, as each of Python's `update_from_kwargs` does.
     pub fn attempted(
         &mut self,
         body: &Map<String, Value>,
+        client: Option<&ClientBody>,
         drops: &[String],
         reasoning_auto_summary: bool,
         max_base64_length: usize,
     ) {
         let params = optional_params(body, drops, reasoning_auto_summary);
-        let messages = body.get("messages").cloned().unwrap_or(Value::Null);
-        self.messages = truncate_base64(
-            with_system_prompt(messages, params.get("system")),
-            max_base64_length,
-        );
+        let from = match client {
+            Some(client) => MessagesSource::Client(client.clone()),
+            None if self.messages_unread => MessagesSource::Own(Value::Null),
+            None => MessagesSource::Own(body.get("messages").cloned().unwrap_or(Value::Null)),
+        };
+        self.read(from, params.get("system").cloned(), max_base64_length);
         self.model_parameters = messages_model_parameters(params);
     }
 
@@ -108,25 +174,26 @@ fn optional_params(
     drops: &[String],
     reasoning_auto_summary: bool,
 ) -> Map<String, Value> {
-    let named = NAMED_PARAMS.iter().filter_map(|&name| {
-        let value = match body.get(name) {
-            Some(value) => value.clone(),
-            None if name == "stream" => Value::Bool(false),
-            None => return None,
-        };
-        Some((name.to_owned(), value))
-    });
+    let stream_default = Value::Bool(false);
+    let named = NAMED_PARAMS
+        .iter()
+        .filter_map(|&name| match body.get(name) {
+            Some(value) => Some((name, value)),
+            None if name == "stream" => Some((name, &stream_default)),
+            None => None,
+        });
     let others = body
         .iter()
         .filter(|(name, _)| !NAMED_PARAMS.contains(&name.as_str()))
-        .map(|(name, value)| (name.clone(), value.clone()));
+        .map(|(name, value)| (name.as_str(), value));
     let (sampling, rest): (Vec<_>, Vec<_>) = named
         .chain(others)
         .filter(|(name, value)| {
             !value.is_null()
                 && !drops.iter().any(|dropped| dropped == name)
-                && MessagesOptionalParams::fields().any(|field| field == name)
+                && MessagesOptionalParams::fields().any(|field| field == *name)
         })
+        .map(|(name, value)| (name.to_owned(), value.clone()))
         .partition(|(name, _)| SAMPLING_PARAMS.contains(&name.as_str()));
     let sampling = SAMPLING_PARAMS
         .iter()
@@ -161,6 +228,7 @@ mod tests {
         let mut logged = LoggedRequest::default();
         logged.attempted(
             &object(body),
+            None,
             &drops,
             reasoning_auto_summary,
             MAX_BASE64_LENGTH_FOR_LOGGING,
@@ -178,7 +246,10 @@ mod tests {
         #[case] requester_metadata: Option<Value>,
     ) {
         let mut logged = LoggedRequest::default();
-        logged.sent(&object(body), MAX_BASE64_LENGTH_FOR_LOGGING);
+        logged.sent(
+            &ClientBody::new(object(body)),
+            MAX_BASE64_LENGTH_FOR_LOGGING,
+        );
         assert_eq!(logged.requester_metadata, requester_metadata.map(object));
     }
 
@@ -201,9 +272,12 @@ mod tests {
         #[case] model_parameters: Value,
     ) {
         let mut logged = LoggedRequest::default();
-        logged.sent(&object(body), MAX_BASE64_LENGTH_FOR_LOGGING);
+        logged.sent(
+            &ClientBody::new(object(body)),
+            MAX_BASE64_LENGTH_FOR_LOGGING,
+        );
         assert_eq!(
-            (logged.messages, Value::Object(logged.model_parameters)),
+            (logged.messages(), Value::Object(logged.model_parameters)),
             (messages, model_parameters)
         );
     }
@@ -213,11 +287,13 @@ mod tests {
         let image = json!({"type": "image", "source": {"type": "base64", "data": "A".repeat(100)}});
         let mut logged = LoggedRequest::default();
         logged.sent(
-            &object(json!({"messages": [{"role": "user", "content": [image]}]})),
+            &ClientBody::new(object(
+                json!({"messages": [{"role": "user", "content": [image]}]}),
+            )),
             MAX_BASE64_LENGTH_FOR_LOGGING,
         );
         assert_eq!(
-            logged.messages,
+            logged.messages(),
             json!([{"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "data": "[base64_data truncated: 75B]"}}
             ]}])
@@ -232,10 +308,13 @@ mod tests {
             "max_tokens": 8,
         }));
         let mut logged = LoggedRequest::default();
-        logged.sent(&body, MAX_BASE64_LENGTH_FOR_LOGGING);
-        logged.attempted(&body, &[], false, MAX_BASE64_LENGTH_FOR_LOGGING);
+        logged.sent(
+            &ClientBody::new(body.clone()),
+            MAX_BASE64_LENGTH_FOR_LOGGING,
+        );
+        logged.attempted(&body, None, &[], false, MAX_BASE64_LENGTH_FOR_LOGGING);
         assert_eq!(
-            (logged.messages, Value::Object(logged.model_parameters)),
+            (logged.messages(), Value::Object(logged.model_parameters)),
             (
                 json!([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}]),
                 json!({"max_tokens": 8, "stream": false})
@@ -353,7 +432,7 @@ mod tests {
             drops,
             false,
         );
-        assert_eq!(logged.messages, expected);
+        assert_eq!(logged.messages(), expected);
     }
 
     #[rstest]
@@ -365,7 +444,7 @@ mod tests {
             false,
         );
         assert_eq!(
-            logged.messages,
+            logged.messages(),
             json!([{"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "data": "[base64_data truncated: 75B]"}}
             ]}])
@@ -384,11 +463,53 @@ mod tests {
             |data: &str| json!({"type": "image", "source": {"type": "base64", "data": data}});
         let body =
             object(json!({"messages": [{"role": "user", "content": [image(&"A".repeat(100))]}]}));
+        let client = ClientBody::new(body.clone());
         let mut logged = LoggedRequest::default();
-        logged.sent(&body, max_base64_length);
-        let sent = logged.messages.clone();
-        logged.attempted(&body, &[], false, max_base64_length);
+        logged.sent(&client, max_base64_length);
+        let sent = logged.messages();
+        logged.attempted(&body, None, &[], false, max_base64_length);
+        let own = logged.messages();
+        logged.attempted(&body, Some(&client), &[], false, max_base64_length);
         let expected = json!([{"role": "user", "content": [image(&logged_data)]}]);
-        assert_eq!((sent, logged.messages), (expected.clone(), expected));
+        assert_eq!(
+            (sent, own, logged.messages()),
+            (expected.clone(), expected.clone(), expected)
+        );
+    }
+
+    #[rstest]
+    fn a_call_no_callback_logs_keeps_no_messages() {
+        let body =
+            object(json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}));
+        let client = ClientBody::new(body.clone());
+        let mut logged = LoggedRequest::default();
+        logged.sent(&client, MAX_BASE64_LENGTH_FOR_LOGGING);
+        logged.unread();
+        logged.attempted(
+            &body,
+            Some(&client),
+            &[],
+            false,
+            MAX_BASE64_LENGTH_FOR_LOGGING,
+        );
+        logged.attempted(&body, None, &[], false, MAX_BASE64_LENGTH_FOR_LOGGING);
+        assert_eq!(
+            (logged.messages, Value::Object(logged.model_parameters)),
+            (
+                LoggedMessages::None,
+                json!({"max_tokens": 8, "stream": false})
+            )
+        );
+    }
+
+    #[rstest]
+    fn the_logged_messages_keep_the_body_as_sent_when_a_hook_changes_it() {
+        let mut client = ClientBody::new(object(json!({"messages": ["sent"]})));
+        let mut logged = LoggedRequest::default();
+        logged.sent(&client, MAX_BASE64_LENGTH_FOR_LOGGING);
+        client
+            .fields_mut()
+            .insert("messages".to_owned(), json!(["changed"]));
+        assert_eq!(logged.messages(), json!(["sent"]));
     }
 }

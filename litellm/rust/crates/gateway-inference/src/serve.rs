@@ -18,7 +18,7 @@ use litellm_router_core::Op;
 use serde_json::{Map, Value};
 
 use crate::{
-    Ended, Error, Gateway, RequestId,
+    ClientBody, Ended, Error, Gateway, RequestId,
     error::ErrorFormat,
     headers::Routing,
     hooks::{self, CallType, HeldStream, ServedBy},
@@ -104,18 +104,18 @@ pub(crate) trait Endpoint: RouteAttempt {
 /// answered here too, so it is told in the route's error format and ends as any other failure.
 pub(crate) async fn run<H, E, B>(
     call: &Call<H>,
-    body: Result<Map<String, Value>, Error>,
+    body: Result<ClientBody, Error>,
     build: B,
 ) -> Response
 where
     H: Host,
     E: Endpoint,
-    B: FnOnce(Map<String, Value>) -> Result<E, Error>,
+    B: FnOnce(ClientBody) -> Result<E, Error>,
 {
     let (gateway, identity) = (&*call.gateway, &call.identity);
-    let serve = |hooks: Arc<H::Hooks>, body: Map<String, Value>| async move {
-        let model = request::model(&body)?.to_owned();
-        let streamed = E::streamed(&body);
+    let serve = |hooks: Arc<H::Hooks>, body: ClientBody| async move {
+        let model = request::model(body.fields())?.to_owned();
+        let streamed = E::streamed(body.fields());
         record::write(|entries| entries.stream_timeout = streamed);
         let _charged_if_dropped = ChargedIfDropped::<H, E> {
             gateway,

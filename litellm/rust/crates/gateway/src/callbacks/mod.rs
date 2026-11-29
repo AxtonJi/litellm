@@ -30,12 +30,11 @@ use litellm_callbacks::{
 use litellm_error::{Report, Source};
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_inference::{
-    CallHooks, HookError, Refusal,
+    CallHooks, ClientBody, HookError, Refusal,
     record::{self, CallState, Charged},
 };
 use litellm_router_core::Router;
 use litellm_standard_logging::StandardLoggingPayload;
-use serde_json::{Map, Value};
 use strum::VariantArray;
 
 use self::{
@@ -178,6 +177,8 @@ pub struct Callbacks {
     callbacks: Vec<Registered>,
     /// What builds a call's `StandardLoggingPayload` for the callbacks that read it.
     payloads: LoggingPayloads,
+    /// Whether any of them reads the payload.
+    reads_payload: bool,
 }
 
 impl Callbacks {
@@ -204,9 +205,18 @@ impl Callbacks {
                 });
             }
         }
+        let reads_payload = callbacks.iter().any(|registered| {
+            registered
+                .callback
+                .manifest()
+                .subscriptions
+                .iter()
+                .any(|subscription| !subscription.reads.intersection(FROM_THE_PAYLOAD).is_empty())
+        });
         Ok(Self {
             callbacks,
             payloads: LoggingPayloads::default(),
+            reads_payload,
         })
     }
 
@@ -339,7 +349,11 @@ impl Call {
                 let callback = registered.callback.clone();
                 hosted::turn(callback, input, state.cloned(), host.as_ref()).await
             }
-            None => registered.callback.handle(&input, state).await,
+            None => {
+                let output = registered.callback.handle(&input, state).await;
+                drop(input);
+                output
+            }
         };
         let Some(verdict) = output? else {
             return Ok(None);
@@ -362,7 +376,7 @@ impl Call {
 }
 
 impl CallHooks for Call {
-    async fn pre_call(&self, body: Map<String, Value>) -> Result<Map<String, Value>, HookError> {
+    async fn pre_call(&self, body: ClientBody) -> Result<ClientBody, HookError> {
         let mut unheld = Some(body);
         record::write(|entries| {
             entries.charged = self.charged.clone();
@@ -382,6 +396,10 @@ impl CallHooks for Call {
 
     async fn post_call_success(&self) -> Result<(), HookError> {
         self.run(Point::PostCallSuccess).await
+    }
+
+    fn reads_payload(&self) -> bool {
+        self.callbacks.reads_payload
     }
 
     async fn response_headers(&self) {
@@ -414,7 +432,7 @@ mod tests {
     };
     use litellm_gateway_inference::{Charge, ServedCall};
     use rstest::rstest;
-    use serde_json::json;
+    use serde_json::{Map, Value, json};
 
     use super::*;
     use parking_lot::Mutex;
@@ -542,8 +560,8 @@ mod tests {
         Arc::new(Callbacks::new(callbacks).unwrap()).begin(&crate::test_support::master())
     }
 
-    fn body() -> Map<String, Value> {
-        Map::from_iter([("model".to_owned(), json!("claude"))])
+    fn body() -> ClientBody {
+        ClientBody::new(Map::from_iter([("model".to_owned(), json!("claude"))]))
     }
 
     fn served() -> ServedCall {
@@ -585,7 +603,10 @@ mod tests {
         .await;
 
         assert_eq!(
-            (admitted.map_err(told), log.lock().clone()),
+            (
+                admitted.map(ClientBody::into_fields).map_err(told),
+                log.lock().clone()
+            ),
             (
                 Ok(Map::from_iter([
                     ("model".to_owned(), json!("claude")),

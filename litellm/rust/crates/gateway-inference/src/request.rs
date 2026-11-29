@@ -3,6 +3,8 @@ use axum::{
     extract::{FromRequest, FromRequestParts, Multipart, Request},
     http::request::Parts,
 };
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
 
 use crate::{BodyError, Error};
@@ -21,6 +23,50 @@ pub(crate) struct Upload {
 /// whoever read the body before the route does not make the route parse it again.
 #[derive(Clone)]
 pub struct JsonObject(pub Map<String, Value>);
+
+/// The client's JSON object body, held once for the call's record, its route and its log. A
+/// change copies it only while another of them still holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientBody(Arc<Value>);
+
+impl ClientBody {
+    pub fn new(fields: Map<String, Value>) -> Self {
+        Self(Arc::new(Value::Object(fields)))
+    }
+
+    pub fn fields(&self) -> &Map<String, Value> {
+        match &*self.0 {
+            Value::Object(fields) => fields,
+            _ => unreachable!("a client body is built from an object"),
+        }
+    }
+
+    pub fn fields_mut(&mut self) -> &mut Map<String, Value> {
+        match Arc::make_mut(&mut self.0) {
+            Value::Object(fields) => fields,
+            _ => unreachable!("a client body is built from an object"),
+        }
+    }
+
+    /// The body as a value its readers share.
+    pub fn shared(&self) -> Arc<Value> {
+        Arc::clone(&self.0)
+    }
+
+    /// The body's own fields, copied only while another reader still holds it.
+    pub fn into_fields(self) -> Map<String, Value> {
+        match Arc::unwrap_or_clone(self.0) {
+            Value::Object(fields) => fields,
+            _ => unreachable!("a client body is built from an object"),
+        }
+    }
+}
+
+impl Default for ClientBody {
+    fn default() -> Self {
+        Self::new(Map::new())
+    }
+}
 
 pub struct RequestId(pub Option<String>);
 

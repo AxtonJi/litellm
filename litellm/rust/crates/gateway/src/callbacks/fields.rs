@@ -2,7 +2,7 @@
 //! the proxy's `v2_proxy_fields.py`. A field the gateway cannot work out yet is left out of what
 //! a callback is handed, and one it has no place for is not written.
 
-use std::time::SystemTime;
+use std::{sync::Arc, time::SystemTime};
 
 use litellm_callbacks::{
     AttemptTiming, CallFacts, CallIds, CallKind, CallTarget, CallTiming, Cost, Deployment, Field,
@@ -15,7 +15,7 @@ use litellm_gateway_auth_core::{
     record::{Budget, Label},
 };
 use litellm_gateway_inference::{
-    CallType,
+    CallType, ClientBody,
     record::{CallState, Charged, Ended, HeadSent, unix},
 };
 use litellm_host::interceptors::Cost as Settled;
@@ -339,10 +339,21 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
     })
 }
 
+/// `field` as its readers share it: the held body as the record holds it, which a large request
+/// is not copied for, and the rest read anew.
+fn shared(entries: &CallState, field: Field) -> Option<Arc<Value>> {
+    match field {
+        Field::RequestBody => entries.body().map(ClientBody::shared),
+        _ => read(entries, field).map(Arc::new),
+    }
+}
+
 fn read(entries: &CallState, field: Field) -> Option<Value> {
     match field {
         Field::Model => entries.model().map(Value::from),
-        Field::RequestBody => entries.body().cloned().map(Value::Object),
+        Field::RequestBody => entries
+            .body()
+            .map(|body| Value::Object(body.fields().clone())),
         Field::RateLimitStatuses => entries.rate_limit_statuses.clone(),
         Field::ResponseHeaders => Some(Value::Object(entries.response_headers().clone())),
         Field::Outcome => record(outcome(entries.ended()?)),
@@ -424,9 +435,10 @@ pub fn input(
     let mut fields = reads
         .iter()
         .filter(|field| !field.by_reference())
-        .filter_map(|field| Some((field, read(entries, field)?)))
-        .fold(FieldValues::new(reads), |fields, (field, value)| {
-            fields.with(field, value)
+        .filter_map(|field| Some((field, shared(entries, field)?)))
+        .fold(FieldValues::new(reads), |mut fields, (field, value)| {
+            fields.insert_shared(field, value);
+            fields
         });
     if let Some(logged) = &logged {
         from_the_payload(&mut fields, reads, logged);
@@ -512,7 +524,10 @@ mod tests {
         let scoped = || {
             record::write(|entries| {
                 entries.call_type = Some(CallType::AnthropicMessages);
-                entries.hold(Map::from_iter([("model".to_owned(), json!("claude"))]));
+                entries.hold(ClientBody::new(Map::from_iter([(
+                    "model".to_owned(),
+                    json!("claude"),
+                )])));
                 look(entries)
             })
             .unwrap()
@@ -632,7 +647,7 @@ mod tests {
         #[case] refused: Unwritable,
     ) {
         assert_eq!(
-            on_a_call(|entries| (write(entries, op), entries.release())),
+            on_a_call(|entries| (write(entries, op), entries.release().into_fields())),
             (
                 Err(refused),
                 Map::from_iter([("model".to_owned(), json!("claude"))])
@@ -677,7 +692,7 @@ mod tests {
             let body = entries.release();
             (
                 on_the_same_hook,
-                body.get(MODEL).cloned(),
+                body.fields().get(MODEL).cloned(),
                 told(entries, Hook::AttemptEnded),
             )
         });
