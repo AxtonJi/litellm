@@ -654,8 +654,8 @@ mod tests {
         Arc::default()
     }
 
-    fn call_pricing(
-        recording: &Arc<Recording>,
+    fn call_pricing<P: Pricing + 'static>(
+        recording: &Arc<P>,
         case: &Case,
         requested: RequestedPricing,
     ) -> Arc<CallPricing> {
@@ -1271,5 +1271,5 @@ mod tests {
         assert_eq!((priced.usage.prompt_tokens, priced.usage.output.text), (4, 0));
         assert_eq!(meter.settled().unwrap().receipt.total, total(&priced.usage));
     }
+
 }
-Exit code: 0

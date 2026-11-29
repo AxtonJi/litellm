@@ -425,4 +425,3 @@ mod tests {
         assert_eq!(reports, expected);
     }
 }
-Exit code: 0
