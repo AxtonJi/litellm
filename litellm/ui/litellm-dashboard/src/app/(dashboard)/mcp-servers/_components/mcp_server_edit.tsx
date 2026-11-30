@@ -162,6 +162,10 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       extra_headers: mcpServer.extra_headers || [],
       oauth_flow_type: oauth2FlowToFormValue(mcpServer.oauth2_flow),
       dcr_bridge: Boolean(mcpServer.dcr_bridge),
+      forward_authorized_token: Boolean(mcpServer.forward_authorized_token),
+      accepted_audiences: mcpServer.accepted_audiences ?? [],
+      required_scopes: mcpServer.required_scopes ?? [],
+      scopes_jwt_field: mcpServer.scopes_jwt_field ?? "scp",
       token_validation_json: mcpServer.token_validation
         ? JSON.stringify(mcpServer.token_validation, null, 2)
         : undefined,

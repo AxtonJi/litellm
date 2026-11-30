@@ -182,6 +182,7 @@ if MCP_AVAILABLE:
         UpdateMCPServerRequest,
         UserAPIKeyAuth,
         UserMCPManagementMode,
+        is_forward_authorized_token_eligible,
         is_per_server_oauth_discovery_eligible,
     )
     from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
@@ -1076,6 +1077,10 @@ if MCP_AVAILABLE:
             max_concurrent_requests=payload.max_concurrent_requests,
             rpm=payload.rpm,
             events=payload.events,
+            forward_authorized_token=payload.forward_authorized_token,
+            accepted_audiences=payload.accepted_audiences or [],
+            required_scopes=payload.required_scopes or [],
+            scopes_jwt_field=payload.scopes_jwt_field,
         )
 
     def get_prisma_client_or_throw(message: str):
@@ -3204,6 +3209,40 @@ if MCP_AVAILABLE:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def _validate_edit_forward_authorized_token(
+        payload: UpdateMCPServerRequest,
+        payload_fields_set: set[str],  # mutable-ok: mutated in place to record auto-cleared field
+        old_server_record: LiteLLM_MCPServerTable | None,
+        old_server_record_read_failed: bool,
+    ) -> UpdateMCPServerRequest:
+        if payload.forward_authorized_token and (old_server_record is not None or old_server_record_read_failed):
+            effective_auth_type: Final = (
+                payload.auth_type
+                if "auth_type" in payload_fields_set
+                else (old_server_record.auth_type if old_server_record is not None else None)
+            )
+            if not is_forward_authorized_token_eligible(effective_auth_type):
+                stored_auth_type_name: Final = (
+                    effective_auth_type.value if isinstance(effective_auth_type, MCPAuth) else effective_auth_type
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "error": (
+                            "forward_authorized_token is only supported for auth_type oauth_delegate "
+                            f"(effective auth_type: {stored_auth_type_name!r})."
+                        )
+                    },
+                )
+        elif (
+            "auth_type" in payload_fields_set
+            and "forward_authorized_token" not in payload_fields_set
+            and not is_forward_authorized_token_eligible(payload.auth_type)
+        ):
+            payload_fields_set.add("forward_authorized_token")
+            return payload.model_copy(update={"forward_authorized_token": False})
+        return payload
+
     @router.put(
         "/server",
         description="Allows deleting mcp serves in the db",
@@ -3290,6 +3329,10 @@ if MCP_AVAILABLE:
                     },
                 )
 
+        validated_payload: Final = _validate_edit_forward_authorized_token(
+            payload, payload_fields_set, old_server_record, old_server_record_read_failed
+        )
+
         if (
             payload.dcr_bridge
             and payload.auth_type is None
@@ -3313,7 +3356,7 @@ if MCP_AVAILABLE:
         # try to update the mcp server
         mcp_server_record_updated: Final = await update_mcp_server(
             prisma_client,
-            payload,
+            validated_payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
         )
