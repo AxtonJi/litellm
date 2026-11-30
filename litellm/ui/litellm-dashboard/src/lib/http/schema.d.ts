@@ -28045,6 +28045,8 @@ export interface components {
             service_principal_id?: string | null;
             /** Tenant Id */
             tenant_id: string;
+            /** Workload Principal Id */
+            workload_principal_id?: string | null;
         };
         /**
          * AgentInterface
@@ -44036,6 +44038,8 @@ export interface components {
              * @default []
              */
             required_scopes: string[];
+            /** Workload Principal Id */
+            workload_principal_id?: string | null;
         };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {

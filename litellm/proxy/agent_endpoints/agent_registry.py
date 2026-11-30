@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, runtime_checkable
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
@@ -210,17 +210,28 @@ class _BoundIdentity(Protocol):
     def client_id(self) -> str: ...
 
 
+@runtime_checkable
+class _HasWorkloadPrincipal(Protocol):
+    @property
+    def workload_principal_id(self) -> str | None: ...
+
+
+def _binding_cache_keys(identity: _BoundIdentity) -> tuple[tuple[str, str, str], ...]:
+    primary: Final = (identity.provider, identity.tenant_id, identity.client_id)
+    if isinstance(identity, _HasWorkloadPrincipal) and identity.workload_principal_id:
+        return (primary, (identity.provider, identity.tenant_id, identity.workload_principal_id))
+    return (primary,)
+
+
 async def _forget_bindings(*identities: _BoundIdentity | None) -> None:
+    from itertools import chain
+
     from litellm.proxy.proxy_server import user_api_key_cache
 
-    await forget_bindings(
-        user_api_key_cache,
-        tuple(
-            (identity.provider, identity.tenant_id, identity.client_id)
-            for identity in identities
-            if identity is not None
-        ),
+    keys: Final = tuple(
+        chain.from_iterable(_binding_cache_keys(identity) for identity in identities if identity is not None)
     )
+    await forget_bindings(user_api_key_cache, keys)
 
 
 async def _forgetting_bindings(written: AgentResponse, previous: AgentResponse | None = None) -> AgentResponse:
@@ -231,6 +242,8 @@ async def _forgetting_bindings(written: AgentResponse, previous: AgentResponse |
 def _registration_conflict(agent: Mapping[str, object]) -> HTTPException:
     application: Final = "Okta" if isinstance(agent.get("identity"), OktaIdentityConfig) else "Entra"
     return HTTPException(409, f"Agent name or {application} application is already registered")
+
+
 def _dump_agent_params(raw: Mapping[str, object]) -> dict[str, object]:
     model_dump: Final[Callable[[], dict[str, object]] | None] = getattr(raw, "model_dump", None)
     if model_dump is not None:
