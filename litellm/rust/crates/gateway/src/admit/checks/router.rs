@@ -9,12 +9,14 @@ use std::collections::BTreeMap;
 use litellm_config::{OptionalPreCallCheck, RouterSettings};
 use litellm_router_core::pre_call_checks;
 
-/// Whether `optional_pre_call_checks` names a check router-core asks the host to run.
+/// Whether `optional_pre_call_checks` names a check router-core asks the host to run. The native
+/// host runs none, and `encrypted_content_affinity` changes only a turn `body::fields` sends to
+/// Python.
 pub(super) fn checked_by_the_host(checks: &Option<Vec<OptionalPreCallCheck>>) -> bool {
-    checks
-        .iter()
-        .flatten()
-        .any(|check| !pre_call_checks::core_runs(check))
+    checks.iter().flatten().any(|check| {
+        !pre_call_checks::core_runs(check)
+            && !matches!(check, OptionalPreCallCheck::EncryptedContentAffinity)
+    })
 }
 
 fn pins(affinity: &Option<BTreeMap<String, Vec<OptionalPreCallCheck>>>, group: &str) -> bool {
