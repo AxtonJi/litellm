@@ -114,7 +114,7 @@ jobs:
             uv pip install --no-deps --python ".venv-$1/bin/python" rust-bridge-dist/litellm-*.whl
           }
           install_all_extras() {
-            UV_PROJECT_ENVIRONMENT=".venv-all-extras-$1" .github/scripts/uv_sync_with_retries.sh --frozen --all-groups --all-extras --python "$1" --no-install-project --no-install-package litellm-proxy &&
+            UV_PROJECT_ENVIRONMENT=".venv-all-extras-$1" .github/scripts/uv_sync_with_retries.sh --frozen --all-groups --all-extras --python "$1" --no-install-project --no-install-package litellm-proxy --no-install-package litellm-proxy-extras &&
             uv pip install --no-deps --python ".venv-all-extras-$1/bin/python" rust-bridge-dist/*.whl
           }
           smoke_core() {

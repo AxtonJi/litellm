@@ -1,0 +1,97 @@
+name: Build proxy extras distributions
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        platform: [manylinux2014, musllinux_1_2]
+        include:
+          - platform: manylinux2014
+            image: ghcr.io/pyo3/maturin:v1.15.0@sha256:1c897d72a79c083cdea8829662f7b28e7657cf5b0d7f44fb4231e55998cf52ed
+          - platform: musllinux_1_2
+            image: ghcr.io/pyo3/maturin:v1.15.0-musllinux@sha256:aa67299a733c9003040f8357bc5c75b10ee08fb573f87f1e813c8f180af32eab
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Build and import the wheel
+        env:
+          BUILD_IMAGE: ${{ matrix.image }}
+          WHEEL_PLATFORM: ${{ matrix.platform }}
+        run: |
+          docker run --rm -v "$PWD:/io" -w /io/litellm/proxy-extras \
+            -e WHEEL_PLATFORM --entrypoint bash "$BUILD_IMAGE" -eu -c '
+              toolchain=$(sed -n "s/^channel = \"\(.*\)\"/\1/p" ../rust/rust-toolchain.toml)
+              rustup toolchain install "$toolchain" --no-self-update --profile minimal
+              export RUSTUP_TOOLCHAIN="$toolchain"
+              maturin build --locked --release --strip --compatibility "$WHEEL_PLATFORM" -i python3.12 --out /io/dist
+              python3.12 -m pip install --no-deps /io/dist/*.whl
+              python3.12 -I -c "from litellm_proxy_extras import _migration_engine as engine; assert engine.pending_names([\"one\"], []) == [\"one\"]"
+            '
+
+      - uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        with:
+          name: proxy-extras-${{ matrix.platform }}-${{ runner.arch }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  desktop:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [macos-15, macos-15-intel, windows-2022]
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: ./.github/actions/setup-uv-with-retries
+        with:
+          version: "0.10.9"
+
+      - name: Build and import the wheel
+        working-directory: litellm/proxy-extras
+        shell: bash
+        env:
+          AWS_LC_SYS_PREBUILT_NASM: "1"
+        run: |
+          uv run --no-project --with maturin==1.15.0 maturin build --locked --release --strip -i python --out ../../dist
+          python -m pip install --no-deps ../../dist/*.whl
+          python -I -c "from litellm_proxy_extras import _migration_engine as engine; assert engine.pending_names(['one'], []) == ['one']"
+      - uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        with:
+          name: proxy-extras-${{ runner.os }}-${{ runner.arch }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-uv-with-retries
+        with:
+          version: "0.10.9"
+      - name: Build and install the source distribution
+        working-directory: litellm/proxy-extras
+        run: |
+          uv build --sdist --out-dir ../../dist
+          uv venv --python 3.9 "$RUNNER_TEMP/extras39"
+          uv pip install --python "$RUNNER_TEMP/extras39/bin/python" ../../dist/*.tar.gz
+          "$RUNNER_TEMP/extras39/bin/python" -I -c "from litellm_proxy_extras.sql_migrations import deploy"
+      - uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        with:
+          name: proxy-extras-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error

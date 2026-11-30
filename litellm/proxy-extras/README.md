@@ -1,6 +1,6 @@
 Additional files for the proxy. Reduces the size of the main litellm package.
 
-Currently, only stores the migration.sql files for litellm-proxy.
+This package ships the proxy’s PostgreSQL migrations and the PyO3 extension that applies them using the shared Rust migration engine.
 
 To install, run:
 

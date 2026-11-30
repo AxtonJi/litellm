@@ -17,6 +17,8 @@ class ClientIdentityError(ValueError):
 LIBPQ_URL_PARAMS: Final = frozenset(
     {
         "host",
+        "hostaddr",
+        "port",
         "sslmode",
         "sslcert",
         "sslkey",
@@ -27,6 +29,8 @@ LIBPQ_URL_PARAMS: Final = frozenset(
         "client_encoding",
         "options",
         "service",
+        "channel_binding",
+        "require_auth",
         "gssencmode",
         "krbsrvname",
         "target_session_attrs",

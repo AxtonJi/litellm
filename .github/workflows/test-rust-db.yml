@@ -6,6 +6,9 @@ on:
       - main
     paths:
       - "litellm/rust/crates/db/**"
+      - "litellm/rust/crates/db-migrate/**"
+      - "litellm/rust/crates/db-testing/**"
+      - "litellm/rust/crates/migration-python/**"
       - "litellm/rust/crates/repositories/**"
       - "litellm/rust/Cargo.toml"
       - "litellm/rust/Cargo.lock"
@@ -27,6 +30,9 @@ on:
       - "lts/**"
     paths:
       - "litellm/rust/crates/db/**"
+      - "litellm/rust/crates/db-migrate/**"
+      - "litellm/rust/crates/db-testing/**"
+      - "litellm/rust/crates/migration-python/**"
       - "litellm/rust/crates/repositories/**"
       - "litellm/rust/Cargo.toml"
       - "litellm/rust/Cargo.lock"
@@ -109,9 +115,13 @@ jobs:
       - name: Install SQLx CLI
         run: cargo install sqlx-cli --version 0.9.0 --locked --no-default-features -F postgres
 
-      - name: Check SQLx query metadata
+      - name: Check repository query metadata
         working-directory: litellm/rust/crates/repositories
         run: cargo sqlx prepare --check
 
+      - name: Check migration query metadata
+        working-directory: litellm/rust/crates/db-migrate
+        run: cargo sqlx prepare --check
+
       - name: Test database queries
-        run: cargo test -p litellm-db -p litellm-repositories --locked -- --include-ignored
+        run: cargo test -p litellm-db -p litellm-db-migrate -p litellm-repositories --locked -- --include-ignored

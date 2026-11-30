@@ -53,6 +53,7 @@ litellm/ui/litellm-dashboard/.next
 litellm/ui/litellm-dashboard/out
 litellm/rust/target/
 litellm/rust_bridge/_native*.so
+litellm/proxy-extras/litellm_proxy_extras/_migration_engine*.so
 *.log
 .env
 .env.local

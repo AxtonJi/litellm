@@ -1,5 +1,8 @@
 import hashlib
+import multiprocessing
 import os
+import socket
+import ssl
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -10,11 +13,12 @@ from uuid import uuid4
 import psycopg
 import pytest
 from litellm_proxy_extras import sql_migrations
-from litellm_proxy_extras.migration_lock import PRISMA_ADVISORY_LOCK_KEY
+from litellm_proxy_extras.migration_lock import PRISMA_ADVISORY_LOCK_KEY, MigrationConnectionError, migration_lock
 from psycopg import sql
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from tests.integration._support.client import eventually
+from tests.integration._support.tls import server_context, write_self_signed_cert
 
 
 def _migration(directory: Path, name: str, script: str) -> Path:
@@ -22,6 +26,28 @@ def _migration(directory: Path, name: str, script: str) -> Path:
     path.parent.mkdir()
     path.write_text(script, encoding="utf-8")
     return path
+
+
+def test_untrusted_postgres_certificate_reports_tls_failure_without_connection_credentials(tmp_path: Path) -> None:
+    tls: Final = server_context(*write_self_signed_cert(tmp_path))
+    password: Final = "migration-test-password"
+
+    def handshake(listener: socket.socket) -> None:
+        with listener.accept()[0] as client:
+            assert client.recv(8, socket.MSG_WAITALL) == bytes.fromhex("0000000804d2162f")
+            client.sendall(b"S")
+            with pytest.raises(ssl.SSLError):
+                tls.wrap_socket(client, server_side=True)
+
+    with socket.create_server(("127.0.0.1", 0)) as listener, ThreadPoolExecutor(max_workers=1) as worker:
+        listener.settimeout(10)
+        negotiation: Final = worker.submit(handshake, listener)
+        database: Final = f"postgresql://postgres:{password}@127.0.0.1:{listener.getsockname()[1]}/test"
+        with pytest.raises(MigrationConnectionError, match=r"(?i)certificat") as failure:
+            sql_migrations.deploy(f"{database}?sslmode=verify-full&sslrootcert=system", "public", tmp_path, 10)
+        negotiation.result(timeout=10)
+    assert "P1001" not in str(failure.value)
+    assert password not in str(failure.value)
 
 
 def test_concurrent_deploys_apply_each_script_once_in_the_configured_schema(tmp_path: Path) -> None:
@@ -47,6 +73,41 @@ def test_concurrent_deploys_apply_each_script_once_in_the_configured_schema(tmp_
         ).fetchall() == [
             (path.parent.name, hashlib.sha256(path.read_bytes()).hexdigest(), 1) for path in (first, second, index)
         ]
+
+
+def test_a_migration_skips_an_unreachable_host_and_writes_to_the_next_one(tmp_path: Path) -> None:
+    url: Final = os.environ["DATABASE_URL"]
+    settings: Final = conninfo_to_dict(url)
+    _migration(tmp_path, "001_events", "CREATE TABLE events (id integer); INSERT INTO events VALUES (42)")
+    with socket.socket() as closed_endpoint:
+        closed_endpoint.bind(("127.0.0.1", 0))
+        unavailable: Final = closed_endpoint.getsockname()[1]
+        hosts: Final = make_conninfo(
+            url,
+            host=f"127.0.0.1,{settings.get('host', '')}",
+            port=f"{unavailable},{settings.get('port', '5432')}",
+            target_session_attrs="read-write",
+        )
+        assert sql_migrations.deploy(hosts, "public", tmp_path, 20) == 1
+
+    with psycopg.connect(url) as db:
+        assert db.execute("SELECT id FROM events").fetchall() == [(42,)]
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires a prefork worker")
+def test_a_forked_worker_can_migrate_after_its_parent_finishes_startup(tmp_path: Path) -> None:
+    url: Final = os.environ["DATABASE_URL"]
+    _migration(tmp_path, "001_events", "CREATE TABLE events (id integer PRIMARY KEY)")
+    assert sql_migrations.deploy(url, "public", tmp_path, 20) == 1
+
+    _migration(tmp_path, "002_write", "INSERT INTO events VALUES (42)")
+    with multiprocessing.get_context("fork").Pool(1) as workers:
+        result: Final = workers.apply_async(sql_migrations.deploy, (url, "public", tmp_path, 20))
+        assert result.get(timeout=30) == 1
+
+    with psycopg.connect(url) as db:
+        assert db.execute("SELECT id FROM events").fetchall() == [(42,)]
+        assert sql_migrations.deploy(url, "public", tmp_path, 20) == 0
 
 
 def test_failed_migration_rolls_back_ddl_and_blocks_later_scripts_until_resolved(tmp_path: Path) -> None:
@@ -307,27 +368,31 @@ def test_recovery_cannot_replay_sql_while_a_writer_that_lost_its_lock_is_still_r
         ).fetchall() == [(True, False), (False, True)]
 
 
-@pytest.mark.parametrize("interruption", ("server_timeout", "deploy_timeout", "custom_index"))
-def test_interrupted_packaged_index_build_can_retry_and_repair_the_index(tmp_path: Path, interruption: str) -> None:
+@pytest.mark.parametrize(
+    ("options", "timeout", "custom_index"),
+    (
+        pytest.param("-cstatement_timeout=1000", 30, False, id="server_timeout"),
+        pytest.param("", 1, False, id="deploy_timeout"),
+        pytest.param("-ctrack_activities=off", 1, False, id="hidden_activity"),
+        pytest.param("-cstatement_timeout=1000", 30, True, id="custom_index"),
+    ),
+)
+def test_interrupted_packaged_index_build_can_retry_and_repair_the_index(
+    tmp_path: Path, options: str, timeout: int, custom_index: bool
+) -> None:
     database_url: Final = os.environ["DATABASE_URL"]
     name: Final = "20261008000100_lens_due_at_index"
     packaged: Final = Path(sql_migrations.__file__).with_name("migrations") / name / "migration.sql"
     source: Final = packaged.read_text(encoding="utf-8")
     _migration(tmp_path, "001_init", 'CREATE TABLE "LiteLLM_Lens" (due_at timestamptz)')
     assert sql_migrations.deploy(database_url, "public", tmp_path, 30) == 1
-    _migration(
-        tmp_path, name, source.replace('"due_at"', '"due_at" DESC') if interruption == "custom_index" else source
-    )
-    url: Final = (
-        database_url
-        if interruption == "deploy_timeout"
-        else make_conninfo(database_url, options="-cstatement_timeout=1000")
-    )
+    _migration(tmp_path, name, source.replace('"due_at"', '"due_at" DESC') if custom_index else source)
+    url: Final = make_conninfo(database_url, options=options) if options else database_url
     with psycopg.connect(database_url) as reader:
         reader.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         reader.execute('SELECT * FROM "LiteLLM_Lens"')
         with pytest.raises((TimeoutError, sql_migrations.MigrationFailed)):
-            sql_migrations.deploy(url, "public", tmp_path, 1 if interruption == "deploy_timeout" else 30)
+            sql_migrations.deploy(url, "public", tmp_path, timeout)
 
     with psycopg.connect(database_url, autocommit=True) as admin:
 
@@ -337,7 +402,7 @@ def test_interrupted_packaged_index_build_can_retry_and_repair_the_index(tmp_pat
             ).fetchone() == (True,)
 
         assert not valid_index()
-        if interruption == "custom_index":
+        if custom_index:
             with pytest.raises(sql_migrations.UnfinishedMigration, match=name):
                 sql_migrations.deploy(database_url, "public", tmp_path, 30)
             return
@@ -389,6 +454,19 @@ def _two_connection_writer(database_url: str) -> Iterator[tuple[str, str]]:
         finally:
             admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(identifier))
             admin.execute(sql.SQL("DROP ROLE {}").format(identifier))
+
+
+def test_concurrent_index_build_observes_new_history_under_repeatable_read(tmp_path: Path) -> None:
+    database_url: Final = os.environ["DATABASE_URL"]
+    url: Final = make_conninfo(database_url, options=r"-cdefault_transaction_isolation=repeatable\ read")
+    _migration(tmp_path, "001_init", "CREATE TABLE events (id int)")
+    _migration(tmp_path, "002_index", "CREATE INDEX CONCURRENTLY by_event ON events (id)")
+    with migration_lock(url):
+        assert sql_migrations.deploy(url, "public", tmp_path, 5) == 2
+    with psycopg.connect(database_url) as connection:
+        assert connection.execute(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = 'by_event'::regclass"
+        ).fetchone() == (True,)
 
 
 def test_concurrent_index_build_uses_at_most_two_database_connections(tmp_path: Path) -> None:

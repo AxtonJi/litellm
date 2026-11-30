@@ -848,26 +848,6 @@ class TestLogMigrationLockHolders:
         assert connections == []
 
 
-@pytest.mark.parametrize(
-    "steps,logs,script,expected",
-    (
-        (1, "", b"CREATE TABLE item (id int);", True),
-        (0, "", b"CREATE TABLE item (id int);", False),
-        (0, "already exists", b"CREATE TABLE item (id int);", False),
-        (1, "permission denied", b"CREATE TABLE item (id int);", False),
-        (1, "", b"CREATE TABLE item (id text);", False),
-        (2, "", b"CREATE TABLE item (id int);", False),
-    ),
-)
-def test_migration_completion_requires_a_matching_successful_script(steps, logs, script, expected):
-    import hashlib
-
-    from litellm_proxy_extras.migration_recovery import MigrationProgress
-
-    progress = MigrationProgress(hashlib.sha256(b"CREATE TABLE item (id int);").hexdigest(), steps, logs)
-    assert progress.confirms_completion("custom", script) is expected
-
-
 class TestJWTKeyMappingCascade:
     """Regression tests for issue #33702.
 

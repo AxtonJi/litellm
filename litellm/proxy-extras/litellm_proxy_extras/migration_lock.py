@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import random
 import re
 import time
@@ -32,7 +34,7 @@ class MissingDatabase(MigrationConnectionError):
         self.name = name
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class AdvisoryLock:
     key: int
     name: str
@@ -54,7 +56,7 @@ if TYPE_CHECKING:
     import psycopg
 
 
-def _migration_url(database_url: str, direct_url: "str | None") -> str:
+def _migration_url(database_url: str, direct_url: str | None) -> str:
     if not direct_url:
         return database_url
     schema: Final = next((value for key, value in parse_qsl(urlsplit(database_url).query) if key == "schema"), "public")
@@ -70,12 +72,12 @@ def migration_environment(environment: Mapping[str, str]) -> Mapping[str, str]:
     return {**environment, "DATABASE_URL": _migration_url(database_url, environment.get("DIRECT_URL"))}
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _LockResult:
     acquired: bool
 
 
-def _try_lock(connection: "psycopg.Connection[tuple[object, ...]]", key: int = MIGRATION_LOCK_KEY) -> bool:
+def _try_lock(connection: psycopg.Connection[tuple[object, ...]], key: int = MIGRATION_LOCK_KEY) -> bool:
     from psycopg.rows import class_row
 
     with connection.cursor(row_factory=class_row(_LockResult)) as cursor:
@@ -83,14 +85,14 @@ def _try_lock(connection: "psycopg.Connection[tuple[object, ...]]", key: int = M
     return row is not None and row.acquired
 
 
-def missing_database(error: "psycopg.Error") -> str | None:
+def missing_database(error: psycopg.Error) -> str | None:
     target: Final = error.pgconn.db.decode("utf-8", errors="replace") if error.pgconn else None
     if target and (error.sqlstate == "3D000" or f'database "{target}" does not exist' in str(error)):
         return target
     return None
 
 
-def _coordination_failure(database_url: str, exc: "psycopg.Error", *, connecting: bool) -> str:
+def _coordination_failure(database_url: str, exc: psycopg.Error, *, connecting: bool) -> str:
     import psycopg
 
     prefix: Final = "Lost or could not establish v2 migration coordination with the database: "
@@ -114,9 +116,9 @@ def _coordination_failure(database_url: str, exc: "psycopg.Error", *, connecting
     return prefix + f"P1001: Can't reach database server at `{host}:{port or 5432}`. {detail}"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class MigrationCoordinator:
-    connection: "psycopg.Connection[tuple[object, ...]]"
+    connection: psycopg.Connection[tuple[object, ...]]
 
     def check_connection(self) -> None:
         self.connection.execute("SELECT 1", prepare=False)
@@ -167,7 +169,9 @@ def migration_lock(
             logger.info("Waiting for the %s (up to %ss)", lock.name, wait_seconds)
             while time.monotonic() < deadline:
                 with connection.transaction():
+                    connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                     if _try_lock(connection, lock.key):
+                        coordinator.check_connection()
                         logger.info("Acquired the %s", lock.name)
 
                         yield coordinator
@@ -183,7 +187,7 @@ def migration_lock(
 
 
 @contextmanager
-def held_migration_lock(connection: "psycopg.Connection[tuple[object, ...]]") -> Generator[bool, None, None]:
+def held_migration_lock(connection: psycopg.Connection[tuple[object, ...]]) -> Generator[bool, None, None]:
     """A session-level, non-blocking hold of the migration coordinator lock on an autocommit
     connection, for DDL that cannot run inside a transaction (`CREATE INDEX CONCURRENTLY`).
     Yields whether the lock was acquired; a v2 resolver or another migration job's index build

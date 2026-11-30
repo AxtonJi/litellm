@@ -20,11 +20,7 @@ from typing import Final
 import psycopg
 import pytest
 from litellm_proxy_extras import migration_data_checks, migration_dry_run, request_log_indexes
-from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY, migration_lock
-from litellm_proxy_extras.migration_recovery import (
-    recover_completed_migration,
-    roll_back_replayable_failed_migration,
-)
+from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY
 from litellm_proxy_extras.request_log_indexes import (
     END_USER_RESTRICTED_PREDICATE,
     REQUEST_LOG_INDEXES,
@@ -32,6 +28,7 @@ from litellm_proxy_extras.request_log_indexes import (
     build_index_on_partitioned_table,
     ensure_request_log_indexes,
 )
+from litellm_proxy_extras.sql_migrations import recover
 from litellm_proxy_extras.utils import ProxyExtrasDBManager
 from psycopg import sql
 from psycopg.abc import Params, QueryNoTemplate
@@ -243,9 +240,7 @@ def _leave_the_tool_index_migration_unfinished(database_url: str, checksum: str)
 
 
 def _recover_tool_index_migration(database_url: str) -> bool:
-    migration: Final = PACKAGE / "migrations" / TOOL_INDEX_MIGRATION / "migration.sql"
-    with migration_lock(database_url) as coordinator:
-        return recover_completed_migration(coordinator, "public", migration)
+    return recover(database_url, "public", PACKAGE / "migrations", TOOL_INDEX_MIGRATION, None, legacy=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -535,13 +530,7 @@ def test_a_failed_tool_index_run_of_the_shipped_file_is_rolled_back_and_its_inde
 def test_a_failed_tool_index_row_with_an_unknown_checksum_is_left_for_the_operator(scratch_database: str) -> None:
     _fail_the_tool_index_migration(scratch_database, hashlib.sha256(b"unrelated checksum").hexdigest())
 
-    with migration_lock(scratch_database) as coordinator:
-        assert (
-            roll_back_replayable_failed_migration(
-                coordinator, "public", PACKAGE / "migrations" / TOOL_INDEX_MIGRATION / "migration.sql"
-            )
-            is False
-        )
+    assert not recover(scratch_database, "public", PACKAGE / "migrations", TOOL_INDEX_MIGRATION, None, legacy=False)
 
     assert _ledger(scratch_database)[TOOL_INDEX_MIGRATION] == (False, False)
 
@@ -555,19 +544,18 @@ def test_a_failed_row_whose_migration_still_runs_sql_in_this_build_is_left_for_t
     still_building.parent.mkdir(parents=True)
     still_building.write_text(ORIGINAL_MIGRATION_SQL[CALL_ID_INDEX_MIGRATION])
 
-    with migration_lock(partitioned_database) as coordinator:
-        assert roll_back_replayable_failed_migration(coordinator, "public", still_building) is False
+    assert not recover(
+        partitioned_database, "public", still_building.parents[1], CALL_ID_INDEX_MIGRATION, None, legacy=False
+    )
 
     assert _ledger(partitioned_database)[CALL_ID_INDEX_MIGRATION] == (False, False)
 
 
 @requires_db
 def test_a_migration_without_a_failed_row_is_not_touched(partitioned_database: str) -> None:
-    inert: Final = PACKAGE / "migrations" / CALL_ID_INDEX_MIGRATION / "migration.sql"
     before: Final = _ledger(partitioned_database)
 
-    with migration_lock(partitioned_database) as coordinator:
-        assert roll_back_replayable_failed_migration(coordinator, "public", inert) is False
+    recover(partitioned_database, "public", PACKAGE / "migrations", CALL_ID_INDEX_MIGRATION, None, legacy=False)
 
     assert _ledger(partitioned_database) == before
 

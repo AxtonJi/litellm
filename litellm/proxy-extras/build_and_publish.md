@@ -21,10 +21,10 @@ cz bump --increment patch
 
 This will automatically:
 - Bump the version in `pyproject.toml` (both `[project].version` and `[tool.commitizen].version`)
-- Update the version in `../pyproject.toml` (root)
+- Update the version in the repository root `pyproject.toml`
 - Create a git commit with the version bump
 
-Then skip to Step 3 (Clean Old Artifacts).
+Continue with the release build.
 
 ### Option B: Manual Version Bump
 
@@ -54,64 +54,17 @@ sed -i '' 's/litellm-proxy-extras==OLD/litellm-proxy-extras==NEW/' pyproject.tom
 
 > **Do NOT skip this step.** The main `litellm` package pins the extras version — if you don't update these, users will install the old version.
 
-## Step 3: Clean Old Artifacts
+## Build the release distributions
+
+After pushing the version bump, run the **Build proxy extras distributions** workflow for that release commit. It builds and imports Linux wheels for glibc and musl on x86-64 and ARM64, macOS wheels for Intel and Apple Silicon, and a Windows x64 wheel. It also builds and installs the source distribution on Python 3.9.
+
+Download all eight artifacts from the successful run into a fresh directory. From the repository root, run the following commands with the workflow run ID.
 
 ```bash
-rm -rf dist/ build/ *.egg-info
+out=$(mktemp -d)
+gh run download "$RUN_ID" --pattern 'proxy-extras-*' --dir "$out"
+uv tool run --from 'twine==6.2.0' twine check "$out"/*/*
+uv tool run --from 'twine==6.2.0' twine upload "$out"/*/*
 ```
 
-## Step 4: Build the Package
-
-```bash
-uv build
-```
-
-This creates `.tar.gz` and `.whl` files in the `dist/` directory.
-
-Verify the build output:
-
-```bash
-ls -la dist/
-```
-
-## Step 5: Upload to PyPI
-
-```bash
-uv tool run --from 'twine==6.2.0' twine upload dist/*
-```
-
-You will be prompted for your PyPI API token:
-
-```
-Enter your API token: pypi-...
-```
-
-> Use `__token__` as the username and your PyPI API token as the password.
-
-## Quick Reference (Copy-Paste)
-
-```bash
-cd litellm/proxy-extras
-rm -rf dist/ build/ *.egg-info
-uv build
-uv tool run --from 'twine==6.2.0' twine upload dist/*
-```
-
----
-
-## Do you want to build and publish a new `litellm-proxy-extras` package? (y/n)
-
-If **yes**, run the following commands in order:
-
-```bash
-cd litellm/proxy-extras
-rm -rf dist/ build/ *.egg-info
-uv build
-uv tool run --from 'twine==6.2.0' twine upload dist/*
-```
-
-When `twine upload` runs, enter your PyPI credentials:
-- **Username:** `__token__`
-- **Password:** *(paste your PyPI API key)*
-
-If **no**, you're done — no package publish needed.
+Use `__token__` as the PyPI username and your API token as the password.

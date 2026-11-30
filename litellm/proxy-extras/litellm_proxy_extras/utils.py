@@ -249,14 +249,11 @@ class ProxyExtrasDBManager:
             )
 
     @staticmethod
-    def _retry_prisma_lock_failure(migrations_dir: str, name: str, started_at: str) -> bool:
-        from litellm_proxy_extras.migration_recovery import migration_script, roll_back_failed_transaction
-
-        script: Final = migration_script(migrations_dir, name)
-        if script is None:
-            return False
-        with ProxyExtrasDBManager._migration_target() as (url, schema), migration_lock(url, PRISMA_LOCK) as coordinator:
-            return roll_back_failed_transaction(coordinator, schema, script, started_at)
+    def _recover_migration(migrations_dir: str, name: str, started_at: str | None, *, legacy: bool = False) -> bool:
+        with ProxyExtrasDBManager._migration_target() as (url, schema):
+            return sql_migrations.recover(
+                url, schema, Path(migrations_dir) / "migrations", name, started_at, legacy=legacy
+            )
 
     @staticmethod
     def _baseline_snapshot() -> tuple[str, str]:
@@ -272,24 +269,6 @@ class ProxyExtrasDBManager:
         migration_paths = glob.glob(f"{migrations_dir}/migrations/*/migration.sql")
         logger.info(f"Found {len(migration_paths)} migrations at {migrations_dir}")
         return [Path(p).parent.name for p in migration_paths]
-
-    @staticmethod
-    def _failed_migration_recovered(migration_name: str, started_at: str) -> bool:
-        import psycopg
-        from psycopg import sql
-
-        try:
-            with (
-                ProxyExtrasDBManager._migration_target() as (url, schema),
-                psycopg.connect(url, connect_timeout=10, autocommit=True, client_encoding="utf8") as conn,
-            ):
-                query: Final = sql.SQL(
-                    "SELECT 1 FROM {} WHERE migration_name = %s AND started_at = %s::timestamptz "
-                    "AND (finished_at IS NOT NULL OR rolled_back_at IS NOT NULL)"
-                ).format(sql.Identifier(schema, "_prisma_migrations"))
-                return conn.execute(query, (migration_name, started_at)).fetchone() is not None
-        except (psycopg.Error, ClientIdentityError):
-            return False
 
     @staticmethod
     def _filter_migration_job_owned_drift(diff_sql: str, partitioned: bool | None = None) -> str:
@@ -699,26 +678,9 @@ class ProxyExtrasDBManager:
     def _setup_database_v2(use_migrate: bool) -> bool:
         if not use_migrate:
             return ProxyExtrasDBManager._run_database_v2(False)
-        from litellm_proxy_extras.migration_recovery import (
-            baseline_current_schema,
-            migration_script,
-            recover_completed_migration,
-            roll_back_replayable_failed_migration,
-        )
+        from litellm_proxy_extras.migration_recovery import baseline_current_schema
 
         migrations_dir: Final = ProxyExtrasDBManager._get_prisma_dir()
-
-        def recover_completed(name: str) -> bool:
-            migration: Final = migration_script(migrations_dir, name)
-            if migration is None:
-                return False
-            with (
-                ProxyExtrasDBManager._migration_target() as (lock_url, schema),
-                migration_lock(lock_url) as coordinator,
-            ):
-                return recover_completed_migration(
-                    coordinator, schema, migration
-                ) or roll_back_replayable_failed_migration(coordinator, schema, migration)
 
         def baseline_existing(directory: str) -> None:
             with (
@@ -734,14 +696,13 @@ class ProxyExtrasDBManager:
                 )
 
         ProxyExtrasDBManager._warn_if_db_ahead_of_head(migrations_dir)
-        while not ProxyExtrasDBManager._run_database_v2(True, recover_completed, baseline_existing, migrations_dir):
+        while not ProxyExtrasDBManager._run_database_v2(True, baseline_existing, migrations_dir):
             continue
         return True
 
     @staticmethod
     def _run_database_v2(
         use_migrate: bool,
-        recover_completed: Callable[[str], bool] = lambda name: False,
         baseline_existing: Callable[[str], None] | None = None,
         directory: str | None = None,
     ) -> bool:
@@ -763,28 +724,27 @@ class ProxyExtrasDBManager:
                 baseline_existing(migrations_dir)
                 return False
             except sql_migrations.UnfinishedMigration as exc:
-                if recover_completed(exc.name):
-                    return False
-                if not ProxyExtrasDBManager._retry_prisma_lock_failure(
-                    migrations_dir, exc.name, exc.started_at
-                ) and not ProxyExtrasDBManager._failed_migration_recovered(exc.name, exc.started_at):
-                    raise RuntimeError(
-                        "Migration completion could not be verified. LiteLLM startup has stopped.\n\n"
-                        f"The `{exc.name}` migration started at {exc.started_at} failed. {exc.logs}\n\n"
-                        "A migration has a start record but no successful completion record. "
-                        "LiteLLM cannot determine whether its SQL committed from this record alone. "
-                        "Startup stopped to avoid repeating or skipping database changes.\n\n"
-                        "Before resolving, stop other migration runners and inspect _prisma_migrations, "
-                        "the named migration.sql from this build, database logs, and the actual database objects and data. "
-                        "Use the same database and this build's schema and migration files for recovery:\n"
-                        "- Only after verifying every migration change is present, run "
-                        "prisma migrate resolve --applied <migration_name>, then retry startup.\n"
-                        "- Only after verifying no migration changes remain (or fully undoing partial changes), run "
-                        "prisma migrate resolve --rolled-back <migration_name>, then retry startup. "
-                        "This command updates history; it does not undo SQL.\n"
-                        "If the outcome remains uncertain, leave migration history unchanged and contact your database "
-                        "administrator. Repeated restarts alone will not resolve this state."
-                    ) from exc
+                if ProxyExtrasDBManager._recover_migration(migrations_dir, exc.name, exc.started_at):
+                    if attempt + 1 == MAX_MIGRATE_DEPLOY_ATTEMPTS:
+                        return False
+                    continue
+                raise RuntimeError(
+                    "Migration completion could not be verified. LiteLLM startup has stopped.\n\n"
+                    f"The `{exc.name}` migration started at {exc.started_at} failed. {exc.logs}\n\n"
+                    "A migration has a start record but no successful completion record. "
+                    "LiteLLM cannot determine whether its SQL committed from this record alone. "
+                    "Startup stopped to avoid repeating or skipping database changes.\n\n"
+                    "Before resolving, stop other migration runners and inspect _prisma_migrations, "
+                    "the named migration.sql from this build, database logs, and the actual database objects and data. "
+                    "Use the same database and this build's schema and migration files for recovery:\n"
+                    "- Only after verifying every migration change is present, run "
+                    "prisma migrate resolve --applied <migration_name>, then retry startup.\n"
+                    "- Only after verifying no migration changes remain (or fully undoing partial changes), run "
+                    "prisma migrate resolve --rolled-back <migration_name>, then retry startup. "
+                    "This command updates history; it does not undo SQL.\n"
+                    "If the outcome remains uncertain, leave migration history unchanged and contact your database "
+                    "administrator. Repeated restarts alone will not resolve this state."
+                ) from exc
             except sql_migrations.MigrationFailed as exc:
                 if exc.sqlstate == "42501":
                     raise RuntimeError(f"Database migration failed due to insufficient permissions. {exc}") from exc
@@ -792,7 +752,7 @@ class ProxyExtrasDBManager:
                     logger.warning("Migration %s timed out waiting for a table lock", exc.name)
                     ProxyExtrasDBManager._log_migration_lock_holders(exc.name)
                 if exc.sqlstate not in ("55P03", "40P01", "57014"):
-                    if recover_completed(exc.name):
+                    if ProxyExtrasDBManager._recover_migration(migrations_dir, exc.name, None):
                         return False
                     raise RuntimeError(f"Database migration failed and cannot be auto-recovered. {exc}") from exc
                 logger.warning(
@@ -1083,13 +1043,11 @@ class ProxyExtrasDBManager:
             ProxyExtrasDBManager._resolve_all_migrations(migrations_dir, schema_path, snapshot=True)
             return False
         except sql_migrations.UnfinishedMigration as exc:
-            from litellm_proxy_extras.migration_recovery import recover_legacy_migration
-
-            with (
-                ProxyExtrasDBManager._migration_target() as (url, schema),
-                migration_lock(url, PRISMA_LOCK) as coordinator,
-            ):
-                recover_legacy_migration(coordinator, schema, migrations_dir, exc.name, exc.started_at)
+            if not ProxyExtrasDBManager._recover_migration(migrations_dir, exc.name, exc.started_at, legacy=True):
+                raise RuntimeError(
+                    f"Migration {exc.name} has SQL whose completion cannot be verified. Inspect its migration history. "
+                    f"{exc.logs}"
+                ) from exc
             return False
         except sql_migrations.MigrationFailed as exc:
             if exc.sqlstate == "42501":

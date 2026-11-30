@@ -29,6 +29,16 @@ use tokio::{
 
 pub use self::error::Error;
 
+/// Runs a future on a current-thread runtime for callers that may fork after returning.
+pub fn run_isolated<F: Future>(future: F) -> std::io::Result<F::Output> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let output = runtime.block_on(future);
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    Ok(output)
+}
+
 /// What a call keeps. The gateway keeps its `CallRecord` here.
 pub type Call = Arc<dyn Any + Send + Sync>;
 

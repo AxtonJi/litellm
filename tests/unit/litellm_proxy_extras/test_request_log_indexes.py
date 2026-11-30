@@ -5,7 +5,7 @@ from typing import Final, NoReturn
 
 import psycopg
 import pytest
-from litellm_proxy_extras.migration_recovery import is_inert_migration
+from litellm_proxy_extras._migration_engine import is_inert_migration
 from litellm_proxy_extras.request_log_indexes import (
     REQUEST_LOG_INDEXES,
     RequestLogIndex,

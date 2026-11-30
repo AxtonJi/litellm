@@ -23,14 +23,35 @@ Repository = "https://github.com/BerriAI/litellm"
 Documentation = "https://docs.litellm.ai"
 
 [build-system]
-requires = ["uv_build==0.11.8"]
-build-backend = "uv_build"
+requires = ["maturin==1.15.0"]
+build-backend = "maturin"
 
 [tool.uv]
 required-version = ">=0.10.9"
+cache-keys = [
+    { file = "pyproject.toml" },
+    { env = "MATURIN_PEP517_ARGS" },
+    { file = "../rust/Cargo.lock" },
+    { file = "../rust/Cargo.toml" },
+    { file = "../rust/rust-toolchain.toml" },
+    { file = "../rust/crates/db-migrate/**/*" },
+    { file = "../rust/crates/migration-python/**/*" },
+    { file = "../rust/crates/call-scope/**/*" },
+    { file = "../rust/crates/redaction/**/*" },
+    { file = "../rust/crates/tracing/**/*" },
+    { file = "litellm_proxy_extras/*.py" },
+    { file = "litellm_proxy_extras/*.pyi" },
+    { file = "litellm_proxy_extras/*.prisma" },
+    { file = "litellm_proxy_extras/migrations/**/*" },
+]
 
-[tool.uv.build-backend]
-module-root = ""
+[tool.maturin]
+manifest-path = "../rust/crates/migration-python/Cargo.toml"
+module-name = "litellm_proxy_extras._migration_engine"
+python-source = "."
+bindings = "pyo3"
+features = ["extension-module", "pyo3/abi3-py39"]
+editable-profile = "dev"
 
 [tool.commitizen]
 version = "0.4.123"

@@ -60,6 +60,15 @@ runs:
         mkdir -p rust-bridge-dist/litellm/rust_bridge
         cp litellm/rust_bridge/_native.abi3.so rust-bridge-dist/litellm/rust_bridge/_native.abi3.so
 
+    - name: Build the migration wheel
+      if: steps.cache.outputs.restored != 'true'
+      shell: bash
+      working-directory: litellm/proxy-extras
+      env:
+        CARGO_INCREMENTAL: "0"
+        UV_PYTHON: "3.12"
+      run: uv run --no-project --with maturin==1.15.0 maturin build --profile dev --strip --locked --out ../../rust-bridge-dist
+
     - name: Build the gateway wheel
       if: steps.cache.outputs.restored != 'true' && inputs.gateway == 'true'
       shell: bash

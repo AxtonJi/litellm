@@ -1,12 +1,12 @@
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
-use sqlx::{PgPool, migrate::Migrator};
+use sqlx::PgPool;
 use testcontainers_modules::{
     postgres::Postgres,
     testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner},
 };
 
-use crate::{Error, PRISMA_MIGRATIONS_DIR, prisma_migrations};
+use crate::{Error, PRISMA_MIGRATIONS_DIR};
 
 const POSTGRES_TAG: &str =
     "16@sha256:e17e86066e5ef83e0952a9347f5c792b7ece00972e2aa787a6986f471b3dd3d5";
@@ -26,9 +26,14 @@ impl MigratedPostgres {
             container.get_host_port_ipv4(5432).await?,
         );
         let pool = PgPool::connect(&url).await?;
-        Migrator::with_migrations(prisma_migrations(Path::new(PRISMA_MIGRATIONS_DIR))?)
-            .run(&pool)
-            .await?;
+        litellm_db_migrate::deploy(
+            &url,
+            "public",
+            Path::new(PRISMA_MIGRATIONS_DIR),
+            Duration::from_secs(600),
+            Duration::from_secs(30),
+        )
+        .await?;
         Ok(Self {
             _container: container,
             url,

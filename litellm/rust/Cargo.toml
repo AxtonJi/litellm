@@ -70,6 +70,7 @@ litellm-llms-types = { path = "crates/llms-types" }
 litellm-core-utils = { path = "crates/core-utils" }
 litellm-env = { path = "crates/env" }
 litellm-yaml = { path = "crates/yaml" }
+litellm-db-migrate = { path = "crates/db-migrate" }
 litellm-db = { path = "crates/db" }
 litellm-db-resolve = { path = "crates/db-resolve" }
 litellm-repositories = { path = "crates/repositories" }

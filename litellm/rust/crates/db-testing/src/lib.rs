@@ -1,7 +1,9 @@
 mod error;
-mod migrations;
 mod postgres;
 
 pub use error::Error;
-pub use migrations::{PRISMA_MIGRATIONS_DIR, prisma_migrations};
+pub const PRISMA_MIGRATIONS_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../proxy-extras/litellm_proxy_extras/migrations"
+);
 pub use postgres::MigratedPostgres;
