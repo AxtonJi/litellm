@@ -11,11 +11,8 @@ crate-type = ["cdylib"]
 
 [features]
 extension-module = ["pyo3/extension-module"]
-fips = ["rustls/fips", "litellm-db-migrate/fips"]
 
 [dependencies]
 litellm-db-migrate = { path = "../db-migrate" }
-litellm-call-scope.workspace = true
 litellm-tracing.workspace = true
 pyo3.workspace = true
-rustls.workspace = true

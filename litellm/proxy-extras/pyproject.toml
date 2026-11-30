@@ -6,8 +6,7 @@ readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
     "cryptography>=49.0.0,<51.0",
-    "psycopg>=3.2,<4.0",
-    "psycopg-binary>=3.2,<4.0",
+    "psycopg[binary]>=3.2,<4.0",
     "pydantic-core>=2,<3",
     "sqlparse>=0.5.5,<1",
 ]
@@ -30,13 +29,13 @@ build-backend = "maturin"
 required-version = ">=0.10.9"
 cache-keys = [
     { file = "pyproject.toml" },
+    { file = ".cargo/config.toml" },
     { env = "MATURIN_PEP517_ARGS" },
     { file = "../rust/Cargo.lock" },
     { file = "../rust/Cargo.toml" },
     { file = "../rust/rust-toolchain.toml" },
     { file = "../rust/crates/db-migrate/**/*" },
     { file = "../rust/crates/migration-python/**/*" },
-    { file = "../rust/crates/call-scope/**/*" },
     { file = "../rust/crates/redaction/**/*" },
     { file = "../rust/crates/tracing/**/*" },
     { file = "litellm_proxy_extras/*.py" },

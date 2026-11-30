@@ -105,7 +105,6 @@ RUN sed -i 's/\r$//' litellm/deploy/docker/build_admin_ui.sh && chmod +x litellm
 ENV AWS_LC_FIPS_SYS_CC=clang
 ARG MATURIN_PEP517_ARGS="--features fips"
 RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no-editable \
-    --config-settings-package "litellm-proxy-extras:maturin.build-args=$MATURIN_PEP517_ARGS --features extension-module,pyo3/abi3-py39" \
     --no-install-package cryptography --no-install-package grpcio --no-install-package psycopg-binary \
     --extra proxy \
     --extra proxy-runtime \
@@ -195,10 +194,9 @@ RUN --mount=type=secret,id=cgr-token \
     HTTP_AUTH="basic:virtualapk.cgr.dev:user:$(cat /run/secrets/cgr-token)" \
     apk add --no-cache binutils
 RUN openssl-fips-test
-RUN for module in litellm.rust_bridge._native litellm_proxy_extras._migration_engine; do \
-      library="$(python -c 'import importlib, sys; print(importlib.import_module(sys.argv[1]).__file__)' "$module")" && \
-      grep -aq 'AWS-LC FIPS ' "$library" || { echo "$module was built without its fips feature"; exit 1; }; \
-    done
+RUN grep -aq 'AWS-LC FIPS ' "$(python -c 'from litellm.rust_bridge import _native; print(_native.__file__)')" \
+    || { echo "the Rust bridge was built without its fips feature"; exit 1; }
+RUN python -c "from psycopg import pq; from litellm_proxy_extras import _migration_engine as e; assert pq.__impl__ != 'binary' and e.libpq_version() == pq.version()"
 RUN python -c "from cryptography.hazmat.bindings._rust import openssl; assert openssl.is_fips_enabled(), openssl.openssl_version_text()"
 RUN for lib in "$(python -c 'import grpc._cython.cygrpc as m; print(m.__file__)')" \
         "$(python -c 'import psycopg; psycopg.pq.version(); print(next(l.split()[-1] for l in open("/proc/self/maps") if "/libpq." in l))')"; do \

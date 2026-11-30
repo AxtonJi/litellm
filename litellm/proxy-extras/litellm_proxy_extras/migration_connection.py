@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import lru_cache
+from importlib import import_module
+from importlib.metadata import distribution
 from pathlib import Path
 from typing import Final
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
@@ -36,6 +40,37 @@ LIBPQ_URL_PARAMS: Final = frozenset(
         "target_session_attrs",
     }
 )
+
+
+@lru_cache(maxsize=1)
+def _libpq_library() -> str:
+    from litellm_proxy_extras.migration_lock import PSYCOPG_UNAVAILABLE_HINT
+
+    try:
+        return _find_libpq_library()
+    except ImportError as exc:
+        raise RuntimeError(f"{exc}. {PSYCOPG_UNAVAILABLE_HINT}") from None
+
+
+def _find_libpq_library() -> str:
+    from psycopg import pq
+    from psycopg.pq.misc import find_libpq_full_path
+
+    if pq.__impl__ == "binary":
+        package: Final = distribution("psycopg-binary")
+        for entry in package.files or ():
+            if re.fullmatch(r"libpq(?:-[0-9a-f]+)?(?:\.so(?:\.\d+)*|(?:\.\d+)*\.dylib|\.dll)", entry.name, re.I):
+                return str(entry.locate())
+        raise ImportError("The installed psycopg-binary wheel is missing its PostgreSQL libpq library")
+    if pq.__impl__ == "c" and os.name == "posix":
+        # dlsym on this extension traverses its linked dependencies, including custom libpq installations.
+        extension: Final = import_module(pq.PGconn.__module__).__file__
+        if extension:
+            return extension
+    library: Final = find_libpq_full_path()
+    if library is None:
+        raise ImportError("Unable to locate the system PostgreSQL libpq used by psycopg")
+    return library
 
 
 def strip_prisma_query_params(url: str) -> str:

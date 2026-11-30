@@ -1,15 +1,21 @@
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Final, Literal
+from urllib.parse import urlencode
+from uuid import uuid4
 
 import psycopg
 import pytest
 from litellm_proxy_extras import sql_migrations
+from psycopg import sql
 from pydantic import BaseModel, ConfigDict
 
 from tests.integration._support.client import eventually
+from tests.integration._support.tls import write_self_signed_cert
 
 _WORKSPACE: Final = Path(__file__).resolve().parents[4] / "litellm" / "rust"
 _PYTHON_HOST: Final = (
@@ -56,9 +62,11 @@ def _script(directory: Path, name: str, source: str) -> None:
     file.write_text(source, encoding="utf-8")
 
 
-def _command(host: Literal["rust", "python"], executable: Path, directory: Path) -> tuple[str, ...]:
+def _command(
+    host: Literal["rust", "python"], executable: Path, directory: Path, schema: str = "public"
+) -> tuple[str, ...]:
     command: Final = (str(executable),) if host == "rust" else (sys.executable, "-c", _PYTHON_HOST)
-    return (*command, "public", str(directory))
+    return (*command, schema, str(directory))
 
 
 @pytest.mark.parametrize("initial_host,upgrade_host", (("rust", "python"), ("python", "rust")))
@@ -120,8 +128,17 @@ def test_a_rust_host_observes_the_interrupted_python_transaction_until_it_is_res
                 owner.wait()
                 gate.execute("SELECT pg_advisory_unlock(98123)")
 
-        attempt: Final = subprocess.run(_command("rust", rust_migration_host, tmp_path), capture_output=True)
+        attempt: Final = subprocess.run(
+            _command("rust", rust_migration_host, tmp_path),
+            env={**os.environ, "PGTZ": "Pacific/Honolulu"},
+            capture_output=True,
+        )
         assert attempt.returncode != 0 and b"002_pending" in attempt.stderr
+        started: Final = gate.execute(
+            "SELECT to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') FROM _prisma_migrations "
+            "WHERE migration_name = '002_pending'"
+        ).fetchone()
+        assert started is not None and started[0].encode() in attempt.stderr
         assert gate.execute("SELECT slot FROM receipts").fetchall() == []
         assert gate.execute(
             "SELECT applied_steps_count, finished_at, rolled_back_at FROM _prisma_migrations WHERE migration_name = '002_pending'"
@@ -139,8 +156,6 @@ def test_a_rust_host_observes_the_interrupted_python_transaction_until_it_is_res
 def test_old_and_new_hosts_serialize_shared_work_while_a_backport_is_running(
     tmp_path: Path, rust_migration_host: Path
 ) -> None:
-    from contextlib import ExitStack
-
     url: Final = os.environ["DATABASE_URL"]
     old: Final = tmp_path / "old"
     new: Final = tmp_path / "new"
@@ -179,3 +194,139 @@ def test_old_and_new_hosts_serialize_shared_work_while_a_backport_is_running(
         assert db.execute(
             "SELECT count(*), count(*) FILTER (WHERE finished_at IS NULL) FROM _prisma_migrations"
         ).fetchone() == (3, 0)
+
+
+@pytest.fixture(scope="module")
+def tls_postgres(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[str, Path]]:
+    directory: Final = tmp_path_factory.mktemp("migration-postgres-tls")
+    certificate, _ = write_self_signed_cert(directory)
+    (directory / "pg_hba.conf").write_text(
+        "local all all trust\nhost all trust_user all trust\nhost all all all scram-sha-256\n", encoding="utf-8"
+    )
+    startup: Final = (
+        "install -m 0600 -o postgres /fixture/key.pem /tmp/server.key && "
+        "cp /fixture/cert.pem /fixture/pg_hba.conf /tmp && "
+        "exec docker-entrypoint.sh postgres -c hba_file=/tmp/pg_hba.conf -c ssl=on "
+        "-c ssl_cert_file=/tmp/cert.pem -c ssl_key_file=/tmp/server.key"
+    )
+    image: Final = "postgres:16@sha256:e17e86066e5ef83e0952a9347f5c792b7ece00972e2aa787a6986f471b3dd3d5"
+    container: Final = subprocess.check_output(
+        (
+            "docker",
+            "run",
+            "--rm",
+            "-d",
+            "-p",
+            "127.0.0.1::5432",
+            "-v",
+            f"{directory}:/fixture:ro",
+            "-e",
+            "POSTGRES_PASSWORD=channel-test",
+            image,
+            "sh",
+            "-c",
+            startup,
+        ),
+        text=True,
+    ).strip()
+    try:
+        address: Final = subprocess.check_output(("docker", "port", container, "5432/tcp"), text=True).strip()
+        uri: Final = f"postgresql://postgres:channel-test@{address}/postgres"
+        eventually(
+            lambda: psycopg.pq.PGconn.ping(uri.encode()), lambda result: result == psycopg.pq.Ping.OK, seconds=60
+        )
+        with psycopg.connect(uri, autocommit=True) as admin:
+            admin.execute("CREATE ROLE trust_user LOGIN")
+            admin.execute("GRANT CREATE ON DATABASE postgres TO trust_user")
+        yield address, certificate
+    finally:
+        subprocess.run(("docker", "rm", "-f", container), check=True, stdout=subprocess.DEVNULL)
+
+
+def test_required_scram_channel_binding_allows_both_hosts_to_share_completed_history(
+    tls_postgres: tuple[str, Path], rust_migration_host: Path, tmp_path: Path
+) -> None:
+    address, certificate = tls_postgres
+    parameters: Final = urlencode(
+        {
+            "sslmode": "verify-full",
+            "sslrootcert": str(certificate),
+            "channel_binding": "require",
+            "require_auth": "scram-sha-256",
+            "gssencmode": "disable",
+        }
+    )
+    url: Final = f"postgresql://postgres:channel-test@{address}/postgres?{parameters}"
+    _script(tmp_path, "001_first", "CREATE TABLE receipts (id int PRIMARY KEY);")
+    subprocess.run(_command("rust", rust_migration_host, tmp_path), env={**os.environ, "DATABASE_URL": url}, check=True)
+    _script(tmp_path, "002_second", "INSERT INTO receipts VALUES (1);")
+    assert sql_migrations.deploy(url, "public", tmp_path, 45) == 1
+    subprocess.run(_command("rust", rust_migration_host, tmp_path), env={**os.environ, "DATABASE_URL": url}, check=True)
+    with psycopg.connect(url) as db:
+        assert db.execute("SELECT id FROM receipts").fetchall() == [(1,)]
+        assert db.execute(
+            "SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL ORDER BY 1"
+        ).fetchall() == [("001_first",), ("002_second",)]
+
+
+@pytest.mark.parametrize(
+    ("role", "profile", "diagnostic"),
+    (
+        ("postgres:channel-test", "sslmode=disable&channel_binding=require&gssencmode=disable", "channel binding"),
+        ("trust_user", "sslmode=require&channel_binding=require&gssencmode=disable", "channel binding"),
+        ("trust_user", "require_auth=scram-sha-256&gssencmode=disable", "authentication"),
+        ("postgres:channel-test", "gssencmode=require", "gss"),
+    ),
+)
+def test_a_transport_requirement_stops_both_hosts_before_creating_history(
+    tls_postgres: tuple[str, Path],
+    rust_migration_host: Path,
+    tmp_path: Path,
+    role: str,
+    profile: str,
+    diagnostic: str,
+) -> None:
+    address, _ = tls_postgres
+    url: Final = f"postgresql://{role}@{address}/postgres?{profile}"
+    _script(tmp_path, "001_write", "CREATE TABLE unexpected_write(id integer);")
+    for host in ("rust", "python"):
+        outcome: Final = subprocess.run(
+            _command(host, rust_migration_host, tmp_path, "denied"),
+            env={**os.environ, "DATABASE_URL": url, "KRB5CCNAME": f"FILE:{tmp_path / 'missing-credentials'}"},
+            capture_output=True,
+            text=True,
+        )
+        assert outcome.returncode != 0 and diagnostic in outcome.stderr.lower()
+        assert "channel-test" not in outcome.stderr
+    with psycopg.connect(f"postgresql://postgres:channel-test@{address}/postgres") as admin:
+        assert admin.execute("SELECT to_regnamespace('denied')").fetchone() == (None,)
+
+
+def test_kerberos_authenticates_and_encrypts_both_migration_writers(rust_migration_host: Path, tmp_path: Path) -> None:
+    url: Final = os.getenv("LITELLM_MIGRATION_TEST_GSS_URL")
+    if not url:
+        pytest.skip("Set LITELLM_MIGRATION_TEST_GSS_URL to a PostgreSQL test database with GSS authentication")
+    schema: Final = f"migration_gss_{uuid4().hex}"
+    env: Final = {**os.environ, "DATABASE_URL": url, "PGGSSENCMODE": "require"}
+    observed: Final = "gss_authenticated, encrypted, principal FROM pg_stat_gssapi WHERE pid = pg_backend_pid();"
+    _script(
+        tmp_path,
+        "001_rust",
+        "CREATE TABLE sessions (writer text PRIMARY KEY, authenticated bool, encrypted bool, principal text); "
+        f"INSERT INTO sessions SELECT 'rust', {observed}",
+    )
+    with psycopg.connect(url, autocommit=True, gssencmode="require") as db:
+        principal: Final = db.execute("SELECT principal FROM pg_stat_gssapi WHERE pid = pg_backend_pid()").fetchone()
+        assert principal is not None and principal[0]
+        try:
+            subprocess.run(_command("rust", rust_migration_host, tmp_path, schema), env=env, check=True)
+            _script(tmp_path, "002_python", f"INSERT INTO sessions SELECT 'python', {observed}")
+            subprocess.run(_command("python", rust_migration_host, tmp_path, schema), env=env, check=True)
+            subprocess.run(_command("rust", rust_migration_host, tmp_path, schema), env=env, check=True)
+            assert db.execute(
+                sql.SQL("SELECT writer, authenticated, encrypted, principal FROM {} ORDER BY writer").format(
+                    sql.Identifier(schema, "sessions")
+                )
+            ).fetchall() == [("python", True, True, principal[0]), ("rust", True, True, principal[0])]
+        finally:
+            db.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))

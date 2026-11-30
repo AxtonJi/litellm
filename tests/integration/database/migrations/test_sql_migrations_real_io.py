@@ -6,6 +6,7 @@ import ssl
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final
 from uuid import uuid4
@@ -18,6 +19,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from tests.integration._support.client import eventually
+from tests.integration._support.ports import allocate_port
 from tests.integration._support.tls import server_context, write_self_signed_cert
 
 
@@ -39,10 +41,11 @@ def test_untrusted_postgres_certificate_reports_tls_failure_without_connection_c
             with pytest.raises(ssl.SSLError):
                 tls.wrap_socket(client, server_side=True)
 
-    with socket.create_server(("127.0.0.1", 0)) as listener, ThreadPoolExecutor(max_workers=1) as worker:
+    port: Final = allocate_port()
+    with socket.create_server(("127.0.0.1", port)) as listener, ThreadPoolExecutor(max_workers=1) as worker:
         listener.settimeout(10)
         negotiation: Final = worker.submit(handshake, listener)
-        database: Final = f"postgresql://postgres:{password}@127.0.0.1:{listener.getsockname()[1]}/test"
+        database: Final = f"postgresql://postgres:{password}@127.0.0.1:{port}/test"
         with pytest.raises(MigrationConnectionError, match=r"(?i)certificat") as failure:
             sql_migrations.deploy(f"{database}?sslmode=verify-full&sslrootcert=system", "public", tmp_path, 10)
         negotiation.result(timeout=10)
@@ -75,17 +78,24 @@ def test_concurrent_deploys_apply_each_script_once_in_the_configured_schema(tmp_
         ]
 
 
-def test_a_migration_skips_an_unreachable_host_and_writes_to_the_next_one(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stall_handshake", (False, True), ids=("refused", "unresponsive"))
+def test_a_migration_skips_an_unavailable_host_and_writes_to_the_next_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stall_handshake: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_MIGRATION_LOCK_TIMEOUT", "10")
     url: Final = os.environ["DATABASE_URL"]
     settings: Final = conninfo_to_dict(url)
     _migration(tmp_path, "001_events", "CREATE TABLE events (id integer); INSERT INTO events VALUES (42)")
-    with socket.socket() as closed_endpoint:
-        closed_endpoint.bind(("127.0.0.1", 0))
-        unavailable: Final = closed_endpoint.getsockname()[1]
+    unavailable: Final = allocate_port()
+    with socket.socket() as endpoint:
+        endpoint.bind(("127.0.0.1", unavailable))
+        if stall_handshake:
+            endpoint.listen()
         hosts: Final = make_conninfo(
             url,
             host=f"127.0.0.1,{settings.get('host', '')}",
             port=f"{unavailable},{settings.get('port', '5432')}",
+            connect_timeout=2,
             target_session_attrs="read-write",
         )
         assert sql_migrations.deploy(hosts, "public", tmp_path, 20) == 1
@@ -129,9 +139,12 @@ def test_failed_migration_rolls_back_ddl_and_blocks_later_scripts_until_resolved
         ).fetchall() == [("001_init", True, False), ("002_column", False, False)]
 
     failed.write_text("ALTER TABLE journal ADD note text;", encoding="utf-8")
-    with pytest.raises(sql_migrations.UnfinishedMigration, match="002_column"):
-        sql_migrations.deploy(database_url, "public", tmp_path, 60)
-    sql_migrations.resolve(database_url, "public", tmp_path, "002_column", applied=False)
+    non_utc: Final = make_conninfo(database_url, options="-cTimeZone=Asia/Seoul")
+    with pytest.raises(sql_migrations.UnfinishedMigration, match="002_column") as unfinished:
+        sql_migrations.deploy(non_utc, "public", tmp_path, 60)
+    started_at: Final = unfinished.value.started_at
+    assert datetime.fromisoformat(started_at).utcoffset() == timedelta(0)
+    sql_migrations.resolve(non_utc, "public", tmp_path, "002_column", applied=False, expected_started_at=started_at)
     assert sql_migrations.deploy(database_url, "public", tmp_path, 60) == 2
     with psycopg.connect(database_url) as connection:
         assert connection.execute("SELECT * FROM journal").fetchall() == [(1, "done")]

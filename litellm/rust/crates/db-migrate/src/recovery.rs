@@ -2,11 +2,10 @@
 use std::{path::Path, sync::LazyLock, time::Duration};
 
 use sha2::{Digest, Sha256};
-use sqlx::{AssertSqlSafe, FromRow};
 
 use crate::{
-    Error, TRANSACTION_ROLLED_BACK_LOG, UNCONFIRMED_LOG, acquire, db_error, ledger::Ledger, policy,
-    raw,
+    Error, TRANSACTION_ROLLED_BACK_LOG, UNCONFIRMED_LOG, acquire, db_error, ledger::Ledger,
+    ledger::fields, policy,
 };
 
 static TRANSACTION_CONTROL: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
@@ -74,7 +73,6 @@ pub fn is_inert_migration(mut sql: &str) -> bool {
 }
 
 /// Evidence recorded under the advisory lock for one full migration name.
-#[derive(FromRow)]
 struct Progress {
     id: String,
     checksum: String,
@@ -131,11 +129,7 @@ impl Progress {
 }
 
 /// Returns true when the named attempt has completed or is safe to retry.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the operator selects the ledger schema at runtime"
-)]
-pub async fn recover(
+pub fn recover(
     database_url: &str,
     schema: &str,
     migrations_dir: &Path,
@@ -152,29 +146,48 @@ pub async fn recover(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    let (mut conn, _) = acquire(database_url, lock_timeout).await?;
-    let db = |err: sqlx::Error| db_error(database_url, &err);
-    raw(&mut conn, "SET LOCAL row_security = off")
-        .await
-        .map_err(db)?;
+    let (mut conn, _) = acquire(database_url, lock_timeout)?;
+    let db = |err| db_error(database_url, &err);
+    conn.batch("SET LOCAL row_security = off").map_err(db)?;
     let table = Ledger::new(schema).table;
-    let rows: Vec<Progress> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT id, checksum, applied_steps_count AS steps, coalesce(logs, '') AS logs,
-         finished_at IS NOT NULL AS finished, ($2::text IS NULL OR started_at = $2::text::timestamptz) AS same_attempt
-         FROM {table} WHERE migration_name = $1 AND rolled_back_at IS NULL FOR UPDATE")))
-        .bind(name).bind(started_at).persistent(false).fetch_all(&mut conn).await.map_err(db)?;
+    let rows = conn
+        .exec(
+            &format!(
+                "SELECT id, checksum, applied_steps_count, coalesce(logs, ''),
+            finished_at IS NOT NULL, ($2::text IS NULL OR started_at = $2::text::timestamptz)
+         FROM {table} WHERE migration_name = $1 AND rolled_back_at IS NULL FOR UPDATE"
+            ),
+            &[Some(name), started_at],
+        )
+        .map_err(db)?
+        .rows
+        .into_iter()
+        .map(|row| {
+            let [id, checksum, steps, logs, finished, same_attempt] = fields(row)?;
+            Ok(Progress {
+                id,
+                checksum,
+                steps: steps.parse().map_err(|_| {
+                    Error::History("Invalid step count in migration history".into())
+                })?,
+                logs,
+                finished: finished == "t",
+                same_attempt: same_attempt == "t",
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
     let recovered = match rows.as_slice() {
-        [row] if let Some(action) = row.action(name,&script,legacy) => {
+        [row] if let Some(action) = row.action(name, &script, legacy) => {
             let field = match action { Action::Finish => "finished_at", Action::RollBack => "rolled_back_at" };
-            sqlx::query(AssertSqlSafe(format!("UPDATE {table} SET {field} = now() WHERE id = $1 AND finished_at IS NULL AND rolled_back_at IS NULL")))
-                .bind(&row.id).persistent(false).execute(&mut conn).await.map_err(db)?.rows_affected() == 1
+            conn.exec(&format!("UPDATE {table} SET {field} = now() WHERE id = $1 AND finished_at IS NULL AND rolled_back_at IS NULL"),
+                &[Some(&row.id)]).map_err(db)?.affected == 1
         }
-        _ if rows.iter().all(|r| r.finished) => rows.iter().any(|r| policy::matches_migration_checksum(name,&script,&r.checksum)) ||
-            sqlx::query_scalar(AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE migration_name = $1 AND started_at = $2::text::timestamptz AND rolled_back_at IS NOT NULL)")))
-                .bind(name).bind(started_at).persistent(false).fetch_one(&mut conn).await.map_err(db)?,
+        _ if rows.iter().all(|r| r.finished) => rows.iter().any(|r| policy::matches_migration_checksum(name, &script, &r.checksum)) ||
+            !conn.exec(&format!("SELECT 1 FROM {table} WHERE migration_name = $1 AND started_at = $2::text::timestamptz AND rolled_back_at IS NOT NULL"),
+                &[Some(name), started_at]).map_err(db)?.rows.is_empty(),
         _ => false,
     };
-    raw(&mut conn, "COMMIT").await.map_err(db)?;
+    conn.batch("COMMIT").map_err(db)?;
     Ok(recovered)
 }
 

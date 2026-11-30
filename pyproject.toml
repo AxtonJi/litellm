@@ -439,6 +439,9 @@ default-groups = ["dev"]
 required-version = ">=0.10.9"
 exclude-newer = "3 days"
 
+[tool.uv.config-settings-package]
+litellm-proxy-extras = { "maturin.build-args" = "--target-dir ../rust/target/migration-python" }
+
 [tool.uv.exclude-newer-package]
 # TODO: remove after 2026-10-25, once brotli 1.2.1 (CVE-2026-111497) clears the 3-day window
 brotli = "2026-10-22T14:01:00Z"

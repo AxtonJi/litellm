@@ -3,8 +3,7 @@ use std::{env, error::Error, path::Path, time::Duration};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let [schema, directory]: [String; 2] = env::args()
         .skip(1)
         .collect::<Vec<_>>()
@@ -16,7 +15,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Path::new(&directory),
         TIMEOUT,
         TIMEOUT,
-    )
-    .await?;
+    )?;
     Ok(())
 }

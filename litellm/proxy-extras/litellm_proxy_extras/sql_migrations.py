@@ -1,4 +1,4 @@
-"""PostgreSQL migration diagnostics and the Python interface to the SQLx engine."""
+"""PostgreSQL migration diagnostics and the Python interface to the Rust migration engine."""
 
 from __future__ import annotations
 
@@ -142,20 +142,10 @@ def _migration_errors() -> Iterator[None]:
         raise MissingDatabase(database_name, f"Database {database_name!r} does not exist") from None
 
 
-def _connection_url(dsn: str) -> str:
-    if dsn.startswith(("postgresql://", "postgres://")):
-        return dsn
-    from urllib.parse import urlencode
-
-    from psycopg.conninfo import conninfo_to_dict
-
-    return "postgresql:///?" + urlencode(conninfo_to_dict(dsn))
-
-
 def deploy(database_url: str, schema: str, migrations_dir: Path, timeout: float) -> int:
     with _migration_errors():
         return _migration_engine.deploy(
-            _connection_url(database_url), schema, migrations_dir, timeout, migration_lock_timeout()
+            database_url, schema, migrations_dir, timeout, migration_lock_timeout()
         )
 
 
@@ -170,7 +160,7 @@ def resolve(
 ) -> None:
     with _migration_errors():
         _migration_engine.resolve(
-            _connection_url(database_url),
+            database_url,
             schema,
             migrations_dir,
             name,
@@ -185,5 +175,5 @@ def recover(
 ) -> bool:
     with _migration_errors():
         return _migration_engine.recover(
-            _connection_url(database_url), schema, migrations_dir, name, started_at, legacy, migration_lock_timeout()
+            database_url, schema, migrations_dir, name, started_at, legacy, migration_lock_timeout()
         )

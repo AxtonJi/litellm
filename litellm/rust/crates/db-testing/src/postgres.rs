@@ -26,14 +26,17 @@ impl MigratedPostgres {
             container.get_host_port_ipv4(5432).await?,
         );
         let pool = PgPool::connect(&url).await?;
-        litellm_db_migrate::deploy(
-            &url,
-            "public",
-            Path::new(PRISMA_MIGRATIONS_DIR),
-            Duration::from_secs(600),
-            Duration::from_secs(30),
-        )
-        .await?;
+        let migration_url = url.clone();
+        tokio::task::spawn_blocking(move || {
+            litellm_db_migrate::deploy(
+                &migration_url,
+                "public",
+                Path::new(PRISMA_MIGRATIONS_DIR),
+                Duration::from_secs(600),
+                Duration::from_secs(30),
+            )
+        })
+        .await??;
         Ok(Self {
             _container: container,
             url,

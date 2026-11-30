@@ -1,6 +1,7 @@
 name: Build proxy extras distributions
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -33,8 +34,8 @@ jobs:
               rustup toolchain install "$toolchain" --no-self-update --profile minimal
               export RUSTUP_TOOLCHAIN="$toolchain"
               maturin build --locked --release --strip --compatibility "$WHEEL_PLATFORM" -i python3.12 --out /io/dist
-              python3.12 -m pip install --no-deps /io/dist/*.whl
-              python3.12 -I -c "from litellm_proxy_extras import _migration_engine as engine; assert engine.pending_names([\"one\"], []) == [\"one\"]"
+              python3.12 -m pip install /io/dist/*.whl
+              python3.12 -I -c "from psycopg import pq; from litellm_proxy_extras import _migration_engine as engine; assert engine.libpq_version() == pq.version()"
             '
 
       - uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
@@ -62,12 +63,10 @@ jobs:
       - name: Build and import the wheel
         working-directory: litellm/proxy-extras
         shell: bash
-        env:
-          AWS_LC_SYS_PREBUILT_NASM: "1"
         run: |
           uv run --no-project --with maturin==1.15.0 maturin build --locked --release --strip -i python --out ../../dist
-          python -m pip install --no-deps ../../dist/*.whl
-          python -I -c "from litellm_proxy_extras import _migration_engine as engine; assert engine.pending_names(['one'], []) == ['one']"
+          python -m pip install ../../dist/*.whl
+          python -I -c "from psycopg import pq; from litellm_proxy_extras import _migration_engine as engine; assert engine.libpq_version() == pq.version()"
       - uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
         with:
           name: proxy-extras-${{ runner.os }}-${{ runner.arch }}
@@ -89,7 +88,7 @@ jobs:
           uv build --sdist --out-dir ../../dist
           uv venv --python 3.9 "$RUNNER_TEMP/extras39"
           uv pip install --python "$RUNNER_TEMP/extras39/bin/python" ../../dist/*.tar.gz
-          "$RUNNER_TEMP/extras39/bin/python" -I -c "from litellm_proxy_extras.sql_migrations import deploy"
+          "$RUNNER_TEMP/extras39/bin/python" -I -c "from psycopg import pq; from litellm_proxy_extras import _migration_engine as engine; assert engine.libpq_version() == pq.version()"
       - uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
         with:
           name: proxy-extras-sdist

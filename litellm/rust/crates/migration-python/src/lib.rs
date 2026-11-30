@@ -1,6 +1,6 @@
 //! Python bindings for the shared PostgreSQL migration engine.
 
-use std::{future::Future, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use litellm_db_migrate::{Error, policy};
 use litellm_tracing::{Level, Logger, Metadata, Record, Sink};
@@ -65,15 +65,26 @@ fn translate(error: Error) -> PyErr {
     }
 }
 
-fn run<T: Send>(operation: impl Future<Output = Result<T, Error>> + Send) -> PyResult<T> {
+#[pyfunction]
+fn libpq_version(py: Python<'_>) -> PyResult<i32> {
+    let path = py
+        .import("litellm_proxy_extras.migration_connection")?
+        .getattr("_libpq_library")?
+        .call0()?
+        .extract::<PathBuf>()?;
+    // psycopg has already imported its libpq from this distribution.
+    unsafe { litellm_db_migrate::initialize_libpq(&path) }.map_err(translate)
+}
+
+fn run<T: Send>(operation: impl FnOnce() -> Result<T, Error> + Send) -> PyResult<T> {
     Python::attach(|py| {
+        libpq_version(py)?;
         let logger = py
             .import("litellm_proxy_extras._logging")?
             .getattr("logger")?
             .unbind();
         let progress = Logger::new(Progress(logger));
-        py.detach(|| litellm_call_scope::run_isolated(progress.instrument(operation)))?
-            .map_err(translate)
+        py.detach(|| progress.scope(operation)).map_err(translate)
     })
 }
 
@@ -90,13 +101,17 @@ fn deploy(
     timeout: f64,
     lock_timeout: f64,
 ) -> PyResult<usize> {
-    run(litellm_db_migrate::deploy(
-        &database_url,
-        &schema,
-        &migrations_dir,
-        duration(timeout)?,
-        duration(lock_timeout)?,
-    ))
+    let timeout = duration(timeout)?;
+    let lock_timeout = duration(lock_timeout)?;
+    run(|| {
+        litellm_db_migrate::deploy(
+            &database_url,
+            &schema,
+            &migrations_dir,
+            timeout,
+            lock_timeout,
+        )
+    })
 }
 
 #[pyfunction]
@@ -110,15 +125,18 @@ fn resolve(
     expected_started_at: Option<String>,
     lock_timeout: f64,
 ) -> PyResult<()> {
-    run(litellm_db_migrate::resolve(
-        &database_url,
-        &schema,
-        &migrations_dir,
-        &name,
-        applied,
-        expected_started_at.as_deref(),
-        duration(lock_timeout)?,
-    ))
+    let lock_timeout = duration(lock_timeout)?;
+    run(|| {
+        litellm_db_migrate::resolve(
+            &database_url,
+            &schema,
+            &migrations_dir,
+            &name,
+            applied,
+            expected_started_at.as_deref(),
+            lock_timeout,
+        )
+    })
 }
 
 #[pyfunction]
@@ -132,15 +150,18 @@ fn recover(
     legacy: bool,
     lock_timeout: f64,
 ) -> PyResult<bool> {
-    run(litellm_db_migrate::recover(
-        &database_url,
-        &schema,
-        &migrations_dir,
-        &name,
-        started_at.as_deref(),
-        legacy,
-        duration(lock_timeout)?,
-    ))
+    let lock_timeout = duration(lock_timeout)?;
+    run(|| {
+        litellm_db_migrate::recover(
+            &database_url,
+            &schema,
+            &migrations_dir,
+            &name,
+            started_at.as_deref(),
+            legacy,
+            lock_timeout,
+        )
+    })
 }
 
 #[pyfunction]
@@ -170,11 +191,6 @@ fn newer_than_build(bundled: Vec<String>, finished: Vec<String>) -> Vec<String> 
 
 #[pymodule(gil_used = true)]
 fn _migration_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    #[cfg(feature = "fips")]
-    let provider = rustls::crypto::default_fips_provider();
-    #[cfg(not(feature = "fips"))]
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    let _ = provider.install_default();
     let py = m.py();
     m.add("ExistingSchemaError", py.get_type::<ExistingSchemaError>())?;
     m.add("InvalidHistoryError", py.get_type::<InvalidHistoryError>())?;
@@ -185,6 +201,7 @@ fn _migration_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "MissingDatabaseError",
         py.get_type::<MissingDatabaseError>(),
     )?;
+    m.add_function(wrap_pyfunction!(libpq_version, m)?)?;
     m.add_function(wrap_pyfunction!(deploy, m)?)?;
     m.add_function(wrap_pyfunction!(resolve, m)?)?;
     m.add_function(wrap_pyfunction!(recover, m)?)?;
