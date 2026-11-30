@@ -273,6 +273,10 @@ class MCPServer(LiteLLMBaseModel):
     # be set explicitly to avoid regressing servers that did not opt in.
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    forward_authorized_token: bool = False
+    accepted_audiences: list[str] | None = None  # mutable-ok: Pydantic JSON list field matching Prisma String[]
+    required_scopes: list[str] | None = None  # mutable-ok: Pydantic JSON list field matching Prisma String[]
+    scopes_jwt_field: str = "scp"
     per_server_oauth_discovery: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default=[])
