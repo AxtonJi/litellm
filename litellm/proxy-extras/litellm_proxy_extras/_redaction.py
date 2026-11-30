@@ -25,7 +25,9 @@ def _url_passwords(url: str) -> frozenset[str]:
         return frozenset()
     query_pairs: Final = tuple(pair.partition("=") for pair in parts.query.split("&"))
     raw_query_passwords: Final = tuple(
-        value for key, separator, value in query_pairs if separator and unquote_plus(key).lower() in _PASSWORD_QUERY_KEYS
+        value
+        for key, separator, value in query_pairs
+        if separator and unquote_plus(key).lower() in _PASSWORD_QUERY_KEYS
     )
     raw_passwords: Final = ((parts.password,) if parts.password else ()) + raw_query_passwords
     decoded: Final = tuple(map(unquote, raw_passwords)) + tuple(map(unquote_plus, raw_query_passwords))

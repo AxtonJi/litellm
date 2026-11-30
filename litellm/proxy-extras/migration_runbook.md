@@ -17,6 +17,8 @@ The compatibility rules live in [migration_policy.py](litellm_proxy_extras/migra
 
 [released_migration_checksums.txt](litellm_proxy_extras/released_migration_checksums.txt) lists names with multiple SQL variants in the published `litellm-proxy-extras` packages through 0.4.123. Each tab-separated line contains a full name followed by the SHA-256 digests of the released files. New changes should ship in a new migration directory.
 
+With Prisma-style TLS URLs, `sslaccept=strict` verifies the server certificate and hostname. For mutual TLS, `sslidentity` selects the PKCS#12 client identity and `sslpassword` unlocks it. A relative identity path resolves beside `schema.prisma`. An image with a read-only root needs a writable temporary directory for the operation's certificate and encrypted private key.
+
 Prisma still provides schema diffs for migration authoring, verified baselines, and the legacy resolver. The explicit `--use_prisma_db_push` option also uses Prisma.
 
 ## Step 0: Sync All `schema.prisma` Files
