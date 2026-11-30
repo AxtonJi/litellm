@@ -18,10 +18,14 @@ AUDIENCE: Final = "api://gateway"
         pytest.param(
             {"issuer": "https://acme.okta.example/other/path"}, "needs an Okta issuer", id="not_an_okta_issuer"
         ),
+        pytest.param({"issuer": CUSTOM + " "}, "needs an Okta issuer", id="trailing_space_in_issuer"),
         pytest.param({"okta_org": None}, "needs okta_org", id="no_org"),
+        pytest.param({"okta_org": "   "}, "needs okta_org", id="blank_org"),
         pytest.param(
             {"audience": None, "disable_audience_validation": True}, "needs audience validation", id="no_audience_check"
         ),
+        pytest.param({"audience": []}, "needs audience validation", id="empty_audience_list"),
+        pytest.param({"audience": "   "}, "needs audience validation", id="blank_audience"),
         pytest.param(
             {"agent_identity_provider": None}, "okta_org needs agent_identity_provider", id="org_without_okta"
         ),

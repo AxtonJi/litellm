@@ -5239,9 +5239,10 @@ class JWTIssuerConfig(LiteLLMBaseModel):
                 f"agent_identity_provider: okta needs an Okta issuer (https://{{domain}} or "
                 f"https://{{domain}}/oauth2/{{id}}), got {self.issuer}"
             )
-        if self.disable_audience_validation:
+        audiences: Final = [self.audience] if isinstance(self.audience, str) else list(self.audience or ())
+        if self.disable_audience_validation or not any(a.strip() for a in audiences):
             raise ValueError("agent_identity_provider: okta needs audience validation")
-        if not self.okta_org:
+        if not self.okta_org or not self.okta_org.strip():
             raise ValueError("agent_identity_provider: okta needs okta_org")
         return self
 

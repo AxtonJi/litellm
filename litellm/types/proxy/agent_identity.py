@@ -32,8 +32,8 @@ class EntraIdentityConfig(LiteLLMBaseModel):
         return f"https://login.microsoftonline.com/{self.tenant_id}/v2.0"
 
 
-OKTA_CUSTOM_ISSUER_PATTERN: Final = r"^https://[^/?#]+/oauth2/[^/?#]+$"
-OKTA_ISSUER_PATTERN: Final = r"^https://[^/?#]+(/oauth2/[^/?#]+)?$"
+OKTA_CUSTOM_ISSUER_PATTERN: Final = r"^https://[^\s/?#]+/oauth2/[^\s/?#]+$"
+OKTA_ISSUER_PATTERN: Final = r"^https://[^\s/?#]+(/oauth2/[^\s/?#]+)?$"
 
 
 class OktaIdentityConfig(LiteLLMBaseModel):
