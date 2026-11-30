@@ -475,7 +475,7 @@ pub(crate) fn refusal(kwarg: &str) -> Option<(&'static str, Asked)> {
 
 /// A warned setting the kwargs set, with what dropping it means. A kwarg with no row is not a Redis setting, so it
 /// is dropped without a warning.
-pub(crate) fn ignored(source: &str, kwarg: &str, value: &Value) -> Option<Ignored> {
+pub(crate) fn ignored_kwarg(source: &str, kwarg: &str, value: &Value) -> Option<Ignored> {
     let consequence = setting(kwarg)?.warning(value)?;
     Some(Ignored {
         setting: source.to_owned(),
