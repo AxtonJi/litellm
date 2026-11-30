@@ -1,4 +1,5 @@
 import glob
+import hashlib
 import os
 import random
 import re
@@ -25,6 +26,7 @@ from litellm_proxy_extras.migration_lock import (
     migration_lock,
     missing_database,
 )
+from litellm_proxy_extras.migration_policy import LEGACY_BASELINE, newer_than_build, unrecognized_history
 from litellm_proxy_extras.prisma_toolchain import (
     PRISMA_COMMAND_TIMEOUT_ENV_VAR,
     PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR,
@@ -69,12 +71,17 @@ def _get_prisma_env() -> dict[str, str]:
     return prisma_env
 
 
-_MIGRATION_TS_RE = re.compile(r"^(\d{14})_")
 
-_MIGRATION_DEADLOCK_MARKER = "deadlock detected"
-_MIGRATION_LOCK_TIMEOUT_MARKER = "canceling statement due to lock timeout"
 INDEX_REPAIR_ADVISORY_LOCK_KEY: Final = int.from_bytes(b"litellm", "big")
 _TRANSIENT_INDEX_SUFFIX_RE: Final = re.compile(r"_cc(?:new|old)\d*$")
+_PARTITIONED_SPEND_LOGS_SQL: Final = (
+    "SELECT 1 "
+    "FROM pg_partitioned_table pt "
+    "JOIN pg_class c ON c.oid = pt.partrelid "
+    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE c.relname = 'LiteLLM_SpendLogs' "
+    "  AND n.nspname = %s"
+)
 _INVALID_LITELLM_INDEXES_SQL: Final = (
     "SELECT n.nspname, c.relname, pg_size_pretty(pg_table_size(t.oid)) "
     "FROM pg_index i "
@@ -174,23 +181,6 @@ def filter_partitioned_spend_logs_diff(diff_sql: str) -> str:
     return "".join(f"{statement};\n\n" for statement in kept)
 
 
-def _migration_timestamp(name: str) -> int:
-    """Extract the leading `YYYYMMDDHHMMSS` timestamp from a migration name.
-
-    Returns 0 if the name doesn't match the Prisma pattern — unexpected-format
-    entries sort as "oldest" and are treated as historical.
-    """
-    m = _MIGRATION_TS_RE.match(name)
-    return int(m.group(1)) if m else 0
-
-
-def _max_migration_timestamp(names) -> int:
-    """Max timestamp in a set/list of migration names (0 if empty)."""
-    if not names:
-        return 0
-    return max(_migration_timestamp(n) for n in names)
-
-
 def _redacted_command(command: object) -> str | tuple[str, ...] | list[str]:
     if isinstance(command, tuple):
         return tuple(_redact_credentials(str(argument)) for argument in command)
@@ -274,31 +264,26 @@ class ProxyExtrasDBManager:
         return sql_migrations.deploy(url, schema, Path(migrations_dir) / "migrations", prisma_migrate_deploy_timeout())
 
     @staticmethod
-    def _resolve_sql_migration(
-        migrations_dir: str, name: str, *, applied: bool, expected_started_at: str | None = None
-    ) -> None:
+    def _retry_prisma_lock_failure(migrations_dir: str, name: str, started_at: str) -> bool:
+        from litellm_proxy_extras.migration_recovery import migration_script, roll_back_failed_transaction
+
+        script: Final = migration_script(migrations_dir, name)
+        if script is None:
+            return False
         url, schema = ProxyExtrasDBManager._migration_target()
-        sql_migrations.resolve(
-            url,
-            schema,
-            Path(migrations_dir) / "migrations",
-            name,
-            applied=applied,
-            expected_started_at=expected_started_at,
-        )
+        with migration_lock(url, PRISMA_LOCK) as coordinator:
+            return roll_back_failed_transaction(coordinator, schema, script, started_at)
 
     @staticmethod
-    def _create_baseline_migration(migrations_dir: str) -> None:
-        migration: Final = Path(migrations_dir) / "migrations" / "0_init" / "migration.sql"
-        migration.parent.mkdir(parents=True, exist_ok=True)
+    def _baseline_snapshot() -> tuple[str, str]:
         env: Final = migration_environment(_get_prisma_env())
         result: Final = prisma_toolchain.schema_diff(
             _get_prisma_command(), ("--from-empty", "--to-url", env["DATABASE_URL"], "--script"), env
         )
-        migration.write_text(result.stdout, encoding="utf-8")
+        return LEGACY_BASELINE, hashlib.sha256(result.stdout.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _get_migration_names(migrations_dir: str) -> list:
+    def _get_migration_names(migrations_dir: str) -> list[str]:
         """Get all migration directory names from the migrations folder"""
         migration_paths = glob.glob(f"{migrations_dir}/migrations/*/migration.sql")
         logger.info(f"Found {len(migration_paths)} migrations at {migrations_dir}")
@@ -321,35 +306,6 @@ class ProxyExtrasDBManager:
             return False
 
     @staticmethod
-    def _is_idempotent_error(error_message: str) -> bool:
-        """
-        Check if the error message indicates an idempotent operation error.
-
-        Idempotent errors (like "column already exists") mean the migration
-        has effectively already been applied, so it's safe to mark as applied.
-
-        Args:
-            error_message: The error message from Prisma migrate
-
-        Returns:
-            bool: True if this is an idempotent error, False otherwise
-        """
-        idempotent_patterns = [
-            r"already exists",
-            r"column .* already exists",
-            r"duplicate key value violates",
-            r"relation .* already exists",
-            r"constraint .* already exists",
-            r"does not exist",
-            r"Can't drop database.* because it doesn't exist",
-        ]
-
-        for pattern in idempotent_patterns:
-            if re.search(pattern, error_message, re.IGNORECASE):
-                return True
-        return False
-
-    @staticmethod
     def _filter_migration_job_owned_drift(diff_sql: str, partitioned: bool | None = None) -> str:
         """The drift script without the indexes the migration job builds (the schema
         declares them, the migrations deliberately do not) and, when LiteLLM_SpendLogs
@@ -365,12 +321,17 @@ class ProxyExtrasDBManager:
         return filter_partitioned_spend_logs_diff(without_indexes)
 
     @staticmethod
-    def _execute_in_schema(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, script: str) -> None:
+    def _execute_in_schema(
+        connection: "psycopg.Connection[tuple[object, ...]]", schema: str, script: str, *, atomic: bool = False
+    ) -> None:
         from psycopg import sql
 
         connection.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(schema)))
         connection.execute("SELECT set_config('statement_timeout', %s, true)", (f"{prisma_command_timeout()}s",))
-        connection.execute(script.encode("utf-8"))
+        if atomic:
+            sql_migrations.execute_atomically(connection, script)
+        else:
+            connection.execute(script.encode("utf-8"))
 
     @staticmethod
     def _execute_schema_sql(script: str) -> None:
@@ -385,38 +346,71 @@ class ProxyExtrasDBManager:
         migrations_dir: str, schema_path: str, mark_all_applied: bool = True, *, snapshot: bool = False
     ) -> None:
         import psycopg
+        import sqlparse
         from psycopg import sql
 
         from litellm_proxy_extras.migration_recovery import migration_files, record_baseline
 
         url, schema = ProxyExtrasDBManager._migration_target()
         with migration_lock(url, PRISMA_LOCK) as coordinator:
+            history: Final = Path(migrations_dir)
             if mark_all_applied:
-                ledger: Final = sql.Identifier(schema, "_prisma_migrations")
-                existing: Final = coordinator.connection.execute(
-                    "SELECT to_regclass(%s)", (ledger.as_string(coordinator.connection),)
-                ).fetchone()
-                if existing is not None and existing[0] is not None:
+                if sql_migrations.ledger_state(coordinator.connection, schema) == "populated":
                     return
-                if snapshot:
-                    ProxyExtrasDBManager._create_baseline_migration(migrations_dir)
-            env: Final = migration_environment(_get_prisma_env())
-            result: Final = prisma_toolchain.schema_diff(
-                _get_prisma_command(),
-                ("--from-url", env["DATABASE_URL"], "--to-schema-datamodel", schema_path, "--script"),
-                env,
+                ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending(target=(url, schema))
+                ProxyExtrasDBManager.raise_if_lens_rename_pending(target=(url, schema))
+            else:
+                rows: Final = coordinator.connection.execute(
+                    sql.SQL("SELECT migration_name FROM {} WHERE rolled_back_at IS NULL").format(
+                        sql.Identifier(schema, "_prisma_migrations")
+                    )
+                ).fetchall()
+                unknown: Final = unrecognized_history(
+                    ProxyExtrasDBManager._get_migration_names(migrations_dir), (str(row[0]) for row in rows)
+                )
+                if unknown:
+                    logger.warning(
+                        "Skipping legacy schema reconciliation because this build lacks migration %s", unknown[0]
+                    )
+                    return
+            snapshot_entry: Final = (
+                (ProxyExtrasDBManager._baseline_snapshot(),)
+                if snapshot and not (history / "migrations" / LEGACY_BASELINE / "migration.sql").is_file()
+                else ()
             )
-            drift: Final = ProxyExtrasDBManager._filter_migration_job_owned_drift(result.stdout)
+            env: Final = migration_environment(_get_prisma_env())
+            try:
+                result: Final = prisma_toolchain.schema_diff(
+                    _get_prisma_command(),
+                    ("--from-url", env["DATABASE_URL"], "--to-schema-datamodel", schema_path, "--script"),
+                    env,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"Schema reconciliation timed out after {exc.timeout} seconds") from None
+            except subprocess.CalledProcessError as exc:
+                detail: Final = exc.stderr or exc.stdout or _redact_command_error(exc)
+                raise RuntimeError(f"Schema reconciliation failed: {_redact_credentials(str(detail))}") from None
+            partitioned: Final = coordinator.connection.execute(_PARTITIONED_SPEND_LOGS_SQL, (schema,)).fetchone()
+            drift: Final = ProxyExtrasDBManager._filter_migration_job_owned_drift(
+                result.stdout, partitioned is not None
+            )
             if drift.strip():
+                transactional: Final = "\n".join(
+                    statement
+                    for statement in sqlparse.split(drift)
+                    if _without_sql_comments(statement).upper() not in ("BEGIN;", "COMMIT;")
+                )
                 try:
-                    ProxyExtrasDBManager._execute_in_schema(coordinator.connection, schema, drift)
+                    ProxyExtrasDBManager._execute_in_schema(coordinator.connection, schema, transactional, atomic=True)
                 except psycopg.Error as exc:
                     raise RuntimeError(f"Failed to apply schema drift: {_redact_credentials(str(exc))}") from None
             if mark_all_applied:
-                record_baseline(coordinator.connection, schema, migration_files(Path(migrations_dir)))
+                record_baseline(coordinator.connection, schema, snapshot_entry + migration_files(history))
 
     @staticmethod
-    def _legacy_schema_object_exists(query: "LiteralString", subject: str, connect: LensCheckConnect | None) -> bool:
+    def _legacy_schema_object_exists(
+        query: "LiteralString", subject: str, connect: LensCheckConnect | None, target: tuple[str, str] | None
+    ) -> bool:
         database_url: Final = os.environ.get("DATABASE_URL")
         if not database_url:
             return False
@@ -424,20 +418,14 @@ class ProxyExtrasDBManager:
             import psycopg
         except ImportError as exc:
             raise RuntimeError(f"Install psycopg to verify {subject} data safety before prisma db push.") from exc
+        url, schema = target or (
+            ProxyExtrasDBManager._strip_prisma_query_params(database_url),
+            ProxyExtrasDBManager._prisma_schema_param(database_url) or "public",
+        )
         open_connection: Final = connect if connect is not None else psycopg.connect
         try:
-            with open_connection(
-                ProxyExtrasDBManager._strip_prisma_query_params(database_url),
-                connect_timeout=10,
-                autocommit=True,
-                client_encoding="utf8",
-            ) as connection:
-                return (
-                    connection.execute(
-                        query, (ProxyExtrasDBManager._prisma_schema_param(database_url) or "public",)
-                    ).fetchone()
-                    is not None
-                )
+            with open_connection(url, connect_timeout=10, autocommit=True, client_encoding="utf8") as connection:
+                return connection.execute(query, (schema,)).fetchone() is not None
         except psycopg.Error as exc:
             raise RuntimeError(
                 f"Cannot verify {subject} data safety; refusing prisma db push. "
@@ -445,13 +433,16 @@ class ProxyExtrasDBManager:
             ) from exc
 
     @staticmethod
-    def raise_if_lens_rename_pending(connect: LensCheckConnect | None = None) -> None:
+    def raise_if_lens_rename_pending(
+        connect: LensCheckConnect | None = None, *, target: tuple[str, str] | None = None
+    ) -> None:
         if ProxyExtrasDBManager._legacy_schema_object_exists(
             "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
             "WHERE n.nspname=%s AND c.relname IN ('LiteLLM_Engine', 'LiteLLM_EngineRun', 'LiteLLM_EngineWorker') "
             "LIMIT 1",
             "Lens",
             connect,
+            target,
         ):
             raise RuntimeError(
                 "Legacy Lens tables exist. prisma db push would drop saved Lens data. "
@@ -460,7 +451,9 @@ class ProxyExtrasDBManager:
             )
 
     @staticmethod
-    def raise_if_customer_member_budget_rename_pending(connect: LensCheckConnect | None = None) -> None:
+    def raise_if_customer_member_budget_rename_pending(
+        connect: LensCheckConnect | None = None, *, target: tuple[str, str] | None = None
+    ) -> None:
         if ProxyExtrasDBManager._legacy_schema_object_exists(
             "SELECT 1 FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid "
             "JOIN pg_namespace n ON n.oid=c.relnamespace "
@@ -468,6 +461,7 @@ class ProxyExtrasDBManager:
             "AND a.attname='budget_template_id' AND NOT a.attisdropped LIMIT 1",
             "customer member budget",
             connect,
+            target,
         ):
             raise RuntimeError(
                 "LiteLLM_CustomerMemberTable still has the budget_template_id column. Syncing the schema would drop it "
@@ -504,12 +498,7 @@ class ProxyExtrasDBManager:
         try:
             with psycopg.connect(cleaned_url, connect_timeout=10, autocommit=True, client_encoding="utf8") as conn:
                 row = conn.execute(
-                    "SELECT 1 "
-                    "FROM pg_partitioned_table pt "
-                    "JOIN pg_class c ON c.oid = pt.partrelid "
-                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                    "WHERE c.relname = 'LiteLLM_SpendLogs' "
-                    "  AND n.nspname = %s",
+                    _PARTITIONED_SPEND_LOGS_SQL,
                     (ProxyExtrasDBManager._prisma_schema_param(database_url) or "public",),
                 ).fetchone()
         except (psycopg.OperationalError, psycopg.DatabaseError):
@@ -552,27 +541,39 @@ class ProxyExtrasDBManager:
         return urlunparse(parsed._replace(netloc=canonical_netloc, query=urlencode(libpq_pairs, quote_via=quote)))
 
     @staticmethod
+    def _strict_default_root_cert() -> str | None:
+        import ssl
+
+        if os.getenv("PGSSLROOTCERT"):
+            return None
+        user_root: Final = (
+            os.path.expandvars(r"%APPDATA%\postgresql\root.crt")
+            if os.name == "nt"
+            else os.path.expanduser("~/.postgresql/root.crt")
+        )
+        if os.path.isabs(user_root) and os.path.isfile(user_root):
+            return user_root
+        try:
+            from psycopg import pq
+        except ImportError:
+            return None
+        return "system" if pq.version() >= 160000 else ssl.get_default_verify_paths().cafile
+
+    @staticmethod
     def _libpq_tls_params(
         pairs: "tuple[tuple[str, str], ...]", sslaccept: "str | None"
     ) -> "tuple[tuple[str, str], ...]":
-        """Undo ``translate_libpq_ssl_params``. Prisma's ``sslcert`` is the CA and
-        ``sslaccept=strict`` checks chain and hostname, which libpq only does in
-        ``sslmode=verify-full``, so strict becomes ``sslrootcert`` plus
-        ``verify-full`` whatever ``sslmode`` said (``disable`` stays off). Prisma
-        defaults an absent ``sslaccept`` to ``accept_invalid_certs`` and anything
-        else to strict. Without strict it checks nothing, so the CA is dropped and
-        ``sslmode`` is kept as is: libpq only verifies when a root cert is present.
-        A URL that also carries ``sslkey`` is libpq's own client-certificate form
-        and is kept."""
-        keys: Final = frozenset(k for k, _ in pairs)
-        if "sslcert" not in keys or "sslkey" in keys:
-            return pairs
-        sslmode: Final = next((v for k, v in pairs if k == "sslmode"), None)
-        rest: Final = tuple((k, v) for k, v in pairs if k not in ("sslcert", "sslmode"))
-        if sslaccept in (None, "accept_invalid_certs") or sslmode == "disable":
-            return rest if sslmode is None else rest + (("sslmode", sslmode),)
-        root_cert: Final = tuple(("sslrootcert", v) for k, v in pairs if k == "sslcert" and "sslrootcert" not in keys)
-        return rest + root_cert + (("sslmode", "verify-full"),)
+        """Prisma's sslcert is a CA. With a client key it is a libpq client certificate."""
+        params: Final = dict(pairs)
+        prisma_ca: Final = params.get("sslcert") if "sslkey" not in params else None
+        kept: Final = tuple((k, v) for k, v in pairs if k != "sslcert" or prisma_ca is None)
+        if sslaccept in (None, "accept_invalid_certs") or params.get("sslmode") == "disable":
+            return kept
+        verified: Final = tuple((k, v) for k, v in kept if k != "sslmode") + (("sslmode", "verify-full"),)
+        if "sslrootcert" in params:
+            return verified
+        root: Final = prisma_ca or ProxyExtrasDBManager._strict_default_root_cert()
+        return verified + (("sslrootcert", root),) if root else verified
 
     @staticmethod
     def _warn_if_db_ahead_of_head(migrations_dir: str) -> None:
@@ -623,17 +624,9 @@ class ProxyExtrasDBManager:
             # never block startup on it.
             return
 
-        applied = {r[0] for r in rows}
-        unknown = applied - known
-        if not unknown:
+        newer: Final = newer_than_build(known, (str(row[0]) for row in rows))
+        if not newer:
             return
-
-        head_newest_ts = _max_migration_timestamp(known)
-        hostile = {name for name in unknown if _migration_timestamp(name) > head_newest_ts}
-        if not hostile:
-            return
-
-        sorted_hostile = sorted(hostile)
         logger.warning(
             "Database has %d migration(s) applied that are NEWER than any "
             "migration this LiteLLM version ships. This usually means the "
@@ -641,8 +634,8 @@ class ProxyExtrasDBManager:
             "endpoints may fail because this proxy's Prisma client does not "
             "know about those schema changes. Consider upgrading this "
             "deployment. Unknown: %s",
-            len(hostile),
-            ", ".join(sorted_hostile[:5]) + (" ..." if len(sorted_hostile) > 5 else ""),
+            len(newer),
+            ", ".join(newer[:5]) + (" ..." if len(newer) > 5 else ""),
         )
 
     @staticmethod
@@ -832,14 +825,12 @@ class ProxyExtrasDBManager:
             except sql_migrations.UnfinishedMigration as exc:
                 if recover_completed(exc.name):
                     return False
-                if _MIGRATION_DEADLOCK_MARKER in exc.logs or _MIGRATION_LOCK_TIMEOUT_MARKER in exc.logs:
-                    ProxyExtrasDBManager._resolve_sql_migration(
-                        migrations_dir, exc.name, applied=False, expected_started_at=exc.started_at
-                    )
-                elif not ProxyExtrasDBManager._failed_migration_recovered(exc.name, exc.started_at):
+                if not ProxyExtrasDBManager._retry_prisma_lock_failure(
+                    migrations_dir, exc.name, exc.started_at
+                ) and not ProxyExtrasDBManager._failed_migration_recovered(exc.name, exc.started_at):
                     raise RuntimeError(
                         "Migration completion could not be verified. LiteLLM startup has stopped.\n\n"
-                        f"The `{exc.name}` migration started at {exc.started_at} failed.\n\n"
+                        f"The `{exc.name}` migration started at {exc.started_at} failed. {exc.logs}\n\n"
                         "A migration has a start record but no successful completion record. "
                         "LiteLLM cannot determine whether its SQL committed from this record alone. "
                         "Startup stopped to avoid repeating or skipping database changes.\n\n"
@@ -1015,8 +1006,9 @@ class ProxyExtrasDBManager:
                 migration_environment(_get_prisma_env()),
             )
         except subprocess.CalledProcessError as exc:
-            diff: Final = str(exc.stdout or exc.stderr or exc).strip()
-            return f"the schema differs from this build. prisma migrate diff:\n{diff}"
+            detail: Final = _redact_credentials(str(exc.stdout or exc.stderr or _redact_command_error(exc))).strip()
+            reason: Final = "the schema differs from this build" if exc.returncode == 2 else "schema verification failed"
+            return f"{reason}. prisma migrate diff:\n{detail}"
         except subprocess.TimeoutExpired as exc:
             return f"prisma migrate diff did not finish within {exc.timeout} s"
         return None
@@ -1049,6 +1041,8 @@ class ProxyExtrasDBManager:
                 )
         except psycopg.OperationalError as exc:
             return (False, f"Could not reach the database: {_redact_credentials(str(exc))}")
+        except (psycopg.Error, sql_migrations.InvalidMigrationHistory, OSError) as exc:
+            return (False, _redact_credentials(str(exc)))
         return (result.ok, dry_run_report(result))
 
     @staticmethod
@@ -1146,7 +1140,6 @@ class ProxyExtrasDBManager:
             ProxyExtrasDBManager._create_missing_database(exc.name)
             return False
         except sql_migrations.ExistingSchema:
-            ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
             ProxyExtrasDBManager._resolve_all_migrations(migrations_dir, schema_path, snapshot=True)
             return False
         except sql_migrations.UnfinishedMigration as exc:
@@ -1158,15 +1151,13 @@ class ProxyExtrasDBManager:
             return False
         except sql_migrations.MigrationFailed as exc:
             if exc.sqlstate == "42501":
-                ProxyExtrasDBManager._resolve_sql_migration(migrations_dir, exc.name, applied=False)
                 raise RuntimeError(f"Migration {exc.name} failed due to insufficient permissions. {exc}") from exc
-            if not ProxyExtrasDBManager._is_idempotent_error(exc.detail):
-                raise
-            ProxyExtrasDBManager._resolve_all_migrations(migrations_dir, schema_path, mark_all_applied=False)
-            ProxyExtrasDBManager._resolve_sql_migration(migrations_dir, exc.name, applied=True)
-            return False
+            raise
         if applied:
-            ProxyExtrasDBManager._resolve_all_migrations(migrations_dir, schema_path, mark_all_applied=False)
+            try:
+                ProxyExtrasDBManager._resolve_all_migrations(migrations_dir, schema_path, mark_all_applied=False)
+            except MigrationConnectionError as exc:
+                raise RuntimeError(f"Schema reconciliation failed: {exc}") from None
         return True
 
     @staticmethod

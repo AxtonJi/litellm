@@ -1,12 +1,10 @@
 import subprocess
+from typing import Final
 from unittest.mock import patch
 
 import pytest
-from litellm_proxy_extras.utils import (
-    ProxyExtrasDBManager,
-    _max_migration_timestamp,
-    _migration_timestamp,
-)
+from litellm_proxy_extras.migration_policy import newer_than_build
+from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
 
 def _fake_migrate_deploy_failure(returncode: int, stderr: str):
@@ -36,23 +34,13 @@ def test_strip_prisma_query_params_passthrough_no_query():
     assert ProxyExtrasDBManager._strip_prisma_query_params(url) == url
 
 
-def test_migration_timestamp_extracts_leading_digits():
-    assert _migration_timestamp("20260101000000_add_foo") == 20260101000000
-    assert _migration_timestamp("20250326162113_baseline") == 20250326162113
-
-
-def test_migration_timestamp_returns_zero_on_malformed():
-    assert _migration_timestamp("0_init") == 0
-    assert _migration_timestamp("not_a_migration") == 0
-
-
-def test_max_migration_timestamp():
-    names = {"20250326000000_a", "20260415000000_b", "20251115000000_c"}
-    assert _max_migration_timestamp(names) == 20260415000000
-
-
-def test_max_migration_timestamp_empty_set():
-    assert _max_migration_timestamp(set()) == 0
+def test_newer_release_warning_ignores_backports_and_legacy_baselines() -> None:
+    bundled: Final = ("20260101000000_current",)
+    newer: Final = "20260201000000_later"
+    assert newer_than_build(
+        bundled, ("0_init", "custom", "20251201000000_earlier", "20260101000000_backport", newer)
+    ) == (newer,)
+    assert newer_than_build((), ("0_init", "custom")) == ()
 
 
 def test_v2_db_push_wraps_subprocess_error_as_runtime_error(monkeypatch, tmp_path):

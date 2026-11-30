@@ -64,7 +64,8 @@ PARTITIONED_PARENT_ERROR: Final = 'cannot create index on partitioned table "Lit
 ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
     {
         "20250510142544_add_session_id_index_spend_logs": (
-            'CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_session_id_idx" ON "LiteLLM_SpendLogs"("session_id");\n'
+            "-- CreateIndex\n"
+            'CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_session_id_idx" ON "LiteLLM_SpendLogs"("session_id");\n\n'
         ),
         TOOL_INDEX_MIGRATION: (
             "-- CreateTable\n"
@@ -80,10 +81,12 @@ ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
             'ON "LiteLLM_SpendLogToolIndex"("tool_name", "start_time");\n'
         ),
         "20260228100000_add_spend_logs_composite_index": (
+            "-- CreateIndex\n"
             'CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_startTime_request_id_idx" '
             'ON "LiteLLM_SpendLogs"("startTime", "request_id");\n'
         ),
         "20260724000000_add_spend_log_tool_index_start_time_idx": (
+            "-- CreateIndex\n"
             'CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogToolIndex_start_time_idx" '
             'ON "LiteLLM_SpendLogToolIndex"("start_time");\n'
         ),
@@ -92,11 +95,7 @@ ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
             'CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_api_key_startTime_idx" '
             'ON "LiteLLM_SpendLogs"("api_key", "startTime");\n'
         ),
-        CALL_ID_INDEX_MIGRATION: (
-            "-- CreateIndex\n"
-            'CREATE INDEX CONCURRENTLY IF NOT EXISTS "LiteLLM_SpendLogs_litellm_call_id_idx" '
-            'ON "LiteLLM_SpendLogs"("litellm_call_id");\n'
-        ),
+        CALL_ID_INDEX_MIGRATION: (Path(__file__).with_name("fixtures") / "v1_103_call_id_index.sql").read_text(),
     }
 )
 CALL_ID_INDEX_DEFINITION: Final = next(index for index in REQUEST_LOG_INDEXES if index.name == CALL_ID_INDEX)

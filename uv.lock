@@ -5626,12 +5626,14 @@ source = { editable = "litellm/proxy-extras" }
 dependencies = [
     { name = "psycopg" },
     { name = "psycopg-binary" },
+    { name = "sqlparse" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "psycopg", specifier = ">=3.2,<4.0" },
     { name = "psycopg-binary", specifier = ">=3.2,<4.0" },
+    { name = "sqlparse", specifier = ">=0.5.5,<1" },
 ]
 
 [[package]]

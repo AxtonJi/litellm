@@ -4,7 +4,6 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from uuid import uuid4
 
@@ -12,21 +11,16 @@ from litellm_proxy_extras import prisma_toolchain
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras._redaction import _redact_credentials
 from litellm_proxy_extras.migration_lock import MigrationCoordinator
-from litellm_proxy_extras.sql_migrations import UNCONFIRMED_LOG, create_ledger
+from litellm_proxy_extras.migration_policy import SUPERSEDED_CHECKSUMS, matches_migration_checksum
+from litellm_proxy_extras.sql_migrations import (
+    TRANSACTION_ROLLED_BACK_LOG,
+    UNCONFIRMED_LOG,
+    create_ledger,
+    ledger_state,
+)
 
 if TYPE_CHECKING:
     import psycopg
-
-
-# SHA-256 of earlier shipped files whose successful run applied everything the current file does,
-# and whose failed run the current file can replay.
-SUPERSEDED_CHECKSUMS: Final = MappingProxyType(
-    {
-        "20260226120000_add_spend_log_tool_index": frozenset(
-            {"019ae3e4e71f35763d6d515e1d463d97e75b8c50e7637c842e4e16ce59009a4b"}
-        )
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,8 +31,12 @@ class MigrationProgress:
     id: str = ""
     finished: bool = False
 
-    def confirms_completion(self, checksums: frozenset[str]) -> bool:
-        return self.applied_steps_count == 1 and not self.logs.strip() and self.checksum in checksums
+    def confirms_completion(self, name: str, script: bytes) -> bool:
+        return (
+            self.applied_steps_count == 1
+            and not self.logs.strip()
+            and matches_migration_checksum(name, script, self.checksum)
+        )
 
 
 def _migration_records(
@@ -47,6 +45,7 @@ def _migration_records(
     from psycopg import sql
     from psycopg.rows import class_row
 
+    connection.execute("SET LOCAL row_security = off")
     with connection.cursor(row_factory=class_row(MigrationProgress)) as cursor:
         records: Final = cursor.execute(
             sql.SQL(
@@ -77,12 +76,9 @@ def recover_completed_migration(coordinator: MigrationCoordinator, schema: str, 
     records: Final = _migration_records(coordinator.connection, schema, migration)
     unfinished: Final = tuple(record for record in records if not record.finished)
     script: Final = migration.read_bytes()
-    checksums: Final = frozenset({hashlib.sha256(script).hexdigest()}) | SUPERSEDED_CHECKSUMS.get(
-        migration.parent.name, frozenset()
-    )
     if not unfinished:
-        return any(record.checksum in checksums for record in records)
-    if len(unfinished) != 1 or not unfinished[0].confirms_completion(checksums):
+        return any(matches_migration_checksum(migration.parent.name, script, record.checksum) for record in records)
+    if len(records) != 1 or not unfinished[0].confirms_completion(migration.parent.name, script):
         return False
     progress: Final = unfinished[0]
     result: Final = coordinator.connection.execute(
@@ -99,39 +95,75 @@ def recover_completed_migration(coordinator: MigrationCoordinator, schema: str, 
     return True
 
 
+_PRISMA_LOCK_ERROR: Final = re.compile(
+    r"^ERROR: (?:deadlock detected|canceling statement due to lock timeout)\s*$", re.MULTILINE
+)
+_NONTRANSACTIONAL_SQL: Final = re.compile(
+    rb"\b(?:ABORT|CALL|COMMIT|CONCURRENTLY|DO|END|PREPARE|ROLLBACK)\b", re.IGNORECASE
+)
+
+
+def roll_back_failed_transaction(
+    coordinator: MigrationCoordinator, schema: str, migration: Path, started_at: str, *, retry_native: bool = False
+) -> bool:
+    from psycopg import sql
+
+    coordinator.acquire_prisma_lock()
+    records: Final = _migration_records(coordinator.connection, schema, migration)
+    if len(records) != 1 or records[0].finished or records[0].applied_steps_count != 0:
+        return False
+    record: Final = records[0]
+    native: Final = retry_native and record.logs.startswith(TRANSACTION_ROLLED_BACK_LOG + "\n")
+    if not native:
+        if not _PRISMA_LOCK_ERROR.search(record.logs) or record.logs.startswith(
+            (UNCONFIRMED_LOG, TRANSACTION_ROLLED_BACK_LOG)
+        ):
+            return False
+        source: Final = migration.read_bytes()
+        if _NONTRANSACTIONAL_SQL.search(source) or hashlib.sha256(source).hexdigest() != record.checksum:
+            return False
+    result: Final = coordinator.connection.execute(
+        sql.SQL("UPDATE {} SET rolled_back_at = now() WHERE id = %s AND started_at = %s::timestamptz").format(
+            sql.Identifier(schema, "_prisma_migrations")
+        ),
+        (record.id, started_at),
+    )
+    return result.rowcount == 1
+
+
 def recover_legacy_migration(
     coordinator: MigrationCoordinator, schema: str, directory: str, name: str, started_at: str
 ) -> None:
     from psycopg import sql
 
     migration: Final = migration_script(directory, name)
-    if migration is not None and recover_completed_migration(coordinator, schema, migration):
-        return
-    record: Final = sql.SQL(
-        "UPDATE {} SET rolled_back_at = now() WHERE migration_name = %s AND started_at = %s::timestamptz "
-        "AND applied_steps_count = 0 AND finished_at IS NULL AND rolled_back_at IS NULL "
-        "AND NOT starts_with(coalesce(logs, ''), %s)"
-    ).format(sql.Identifier(schema, "_prisma_migrations"))
-    result: Final = coordinator.connection.execute(record, (name, started_at, UNCONFIRMED_LOG))
-    if result.rowcount:
+    if migration is None:
+        raise RuntimeError(f"Missing migration.sql for unfinished migration {name}. Inspect its migration history.")
+    if (
+        recover_completed_migration(coordinator, schema, migration)
+        or roll_back_replayable_failed_migration(coordinator, schema, migration)
+        or roll_back_failed_transaction(coordinator, schema, migration, started_at, retry_native=True)
+    ):
         return
     unfinished: Final = coordinator.connection.execute(
         sql.SQL(
-            "SELECT 1 FROM {} WHERE migration_name = %s AND started_at = %s::timestamptz "
+            "SELECT coalesce(logs, '') FROM {} WHERE migration_name = %s AND started_at = %s::timestamptz "
             "AND finished_at IS NULL AND rolled_back_at IS NULL"
         ).format(sql.Identifier(schema, "_prisma_migrations")),
         (name, started_at),
     ).fetchone()
     if unfinished:
         raise RuntimeError(
-            f"Migration {name} has SQL whose completion cannot be verified. Inspect its migration history."
+            f"Migration {name} has SQL whose completion cannot be verified. Inspect its migration history. "
+            f"{_redact_credentials(str(unfinished[0]))}"
         )
 
 
 def migration_files(directory: Path) -> tuple[tuple[str, str], ...]:
     return tuple(
-        (path.parent.name, hashlib.sha256(path.read_bytes()).hexdigest())
-        for path in sorted((directory / "migrations").glob("*/migration.sql"))
+        (path.name, hashlib.sha256((path / "migration.sql").read_bytes()).hexdigest())
+        for path in sorted((directory / "migrations").iterdir())
+        if path.is_dir()
     )
 
 
@@ -154,18 +186,12 @@ def baseline_current_schema(
     prisma_command: str,
     prisma_env: Mapping[str, str],
 ) -> None:
-    from psycopg import sql
-
+    coordinator.acquire_prisma_lock()
+    if ledger_state(coordinator.connection, schema) == "populated":
+        return
     if not has_packaged_history(migrations_dir):
         raise RuntimeError("Cannot automatically baseline an existing database with custom migration history.")
     migrations: Final = migration_files(migrations_dir)
-
-    coordinator.acquire_prisma_lock()
-    existing: Final = coordinator.connection.execute(
-        "SELECT to_regclass(%s)", (sql.Identifier(schema, "_prisma_migrations").as_string(coordinator.connection),)
-    ).fetchone()
-    if existing is not None and existing[0] is not None:
-        return
     try:
         prisma_toolchain.schema_diff(
             prisma_command,
@@ -183,8 +209,8 @@ def baseline_current_schema(
             "Cannot automatically baseline this database: its schema has not been verified to match this build. "
             "Establish the existing migration history before retrying. No schema reconciliation was performed. "
             "If using a transaction pooler, configure DIRECT_URL to reach the same database without the pooler. "
-            f"Schema verification detail: {_redact_credentials(str(exc.stderr))}"
-        ) from exc
+            f"Schema verification detail: {_redact_credentials(str(exc.stderr or exc.stdout or type(exc).__name__))}"
+        ) from None
 
     record_baseline(coordinator.connection, schema, migrations)
     logger.warning(
@@ -202,7 +228,8 @@ def record_baseline(
     from psycopg import sql
 
     ledger: Final = sql.Identifier(schema, "_prisma_migrations")
-    create_ledger(connection, schema)
+    if ledger_state(connection, schema) == "missing":
+        create_ledger(connection, schema)
     with connection.cursor() as cursor:
         cursor.executemany(
             sql.SQL(
@@ -211,18 +238,19 @@ def record_baseline(
             ).format(ledger),
             tuple((str(uuid4()), checksum, name) for name, checksum in migrations),
         )
+        if cursor.rowcount != len(migrations):
+            raise RuntimeError("Could not record every baseline migration. Inspect the migration history table.")
 
 
-_LINE_COMMENT_RE: Final = re.compile(r"--[^\n]*")
-_BLOCK_COMMENT_RE: Final = re.compile(r"/\*.*?\*/", re.DOTALL)
-_NO_OP_STATEMENT_RE: Final = re.compile(r"^\s*SELECT\s+1\s*$", re.IGNORECASE)
+_COMMENT: Final = re.compile(r"--[^\r\n]*|/\*(?:[^*/]|/(?!\*)|\*(?!/))*\*/")
+_NO_OP_STATEMENT_RE: Final = re.compile(r"\s*(?:SELECT\s+1\s*)?", re.IGNORECASE | re.ASCII)
 
 
 def is_inert_migration(script: str) -> bool:
     """Whether a migration file changes nothing: only comments and `SELECT 1`, so
     applying it can neither repeat nor skip a database change."""
-    stripped: Final = _LINE_COMMENT_RE.sub("", _BLOCK_COMMENT_RE.sub("", script))
-    return all(not part.strip() or _NO_OP_STATEMENT_RE.match(part) for part in stripped.split(";"))
+    stripped: Final = _COMMENT.sub(" ", script)
+    return all(_NO_OP_STATEMENT_RE.fullmatch(part) is not None for part in stripped.split(";"))
 
 
 def roll_back_replayable_failed_migration(coordinator: MigrationCoordinator, schema: str, migration: Path) -> bool:
@@ -234,14 +262,18 @@ def roll_back_replayable_failed_migration(coordinator: MigrationCoordinator, sch
     """
     from psycopg import sql
 
-    inert: Final = is_inert_migration(migration.read_text(encoding="utf-8"))
+    script: Final = migration.read_bytes()
+    inert: Final = is_inert_migration(script.decode("utf-8"))
     superseded: Final = SUPERSEDED_CHECKSUMS.get(migration.parent.name, frozenset())
     if not inert and not superseded:
         return False
     coordinator.acquire_prisma_lock()
     records: Final = _migration_records(coordinator.connection, schema, migration)
     unfinished: Final = tuple(record for record in records if not record.finished)
-    if len(unfinished) != 1 or not (inert or unfinished[0].checksum in superseded):
+    if len(records) != 1 or len(unfinished) != 1:
+        return False
+    checksum: Final = unfinished[0].checksum
+    if not (inert or checksum in superseded) or not matches_migration_checksum(migration.parent.name, script, checksum):
         return False
     result: Final = coordinator.connection.execute(
         sql.SQL(

@@ -85,8 +85,16 @@ class TestIsInertMigration:
             '-- comment\nCREATE INDEX "ix" ON "t" ("a");',
             "/* c */ ALTER TABLE t ADD COLUMN a TEXT",
             'SELECT 1; DROP INDEX "ix";',
+            "-- /*\nINSERT INTO journal VALUES (1);\n-- */\nSELECT 1;",
         ),
-        ids=("select-2", "select-from", "index-after-comment", "alter-after-block-comment", "drop-after-select-1"),
+        ids=(
+            "select-2",
+            "select-from",
+            "index-after-comment",
+            "alter-after-block-comment",
+            "drop-after-select-1",
+            "comment-markers-inside-line-comments",
+        ),
     )
     def test_any_statement_is_not_inert(self, script: str):
         assert is_inert_migration(script) is False

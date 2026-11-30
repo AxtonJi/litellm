@@ -169,51 +169,6 @@ def test_custom_prisma_dir(monkeypatch):
     assert os.path.exists(migrations_dir)
 
 
-class TestIdempotentErrorDetection:
-    """Test cases for idempotent error detection in Prisma migrations"""
-
-    def test_is_idempotent_error_already_exists(self):
-        """Test detection of generic 'already exists' error"""
-        error_message = "object already exists"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-    def test_is_idempotent_error_column_already_exists(self):
-        """Test detection of 'column already exists' error"""
-        error_message = "column 'email' already exists"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-    def test_is_idempotent_error_duplicate_key(self):
-        """Test detection of duplicate key violation error"""
-        error_message = "duplicate key value violates unique constraint"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-    def test_is_idempotent_error_relation_already_exists(self):
-        """Test detection of 'relation already exists' error"""
-        error_message = "relation 'users_pkey' already exists"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-    def test_is_idempotent_error_constraint_already_exists(self):
-        """Test detection of 'constraint already exists' error"""
-        error_message = "constraint 'fk_user_id' already exists"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-
-    def test_is_idempotent_error_case_insensitive(self):
-        """Test that idempotent error detection is case insensitive"""
-        error_message = "COLUMN 'ID' ALREADY EXISTS"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-    def test_is_idempotent_error_does_not_exist(self):
-        """Test detection of 'does not exist' error"""
-        error_message = "ERROR: index 'idx' does not exist"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-    def test_is_idempotent_error_negative(self):
-        """Test that non-idempotent errors are not detected as idempotent errors"""
-        error_message = "Database error code: 42501 - permission denied"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is False
-
-
 def _get_all_migrations():
     """Return (migration_name, sql_content) pairs for all migrations."""
     migration_files = sorted(
@@ -910,7 +865,7 @@ def test_migration_completion_requires_a_matching_successful_script(steps, logs,
     from litellm_proxy_extras.migration_recovery import MigrationProgress
 
     progress = MigrationProgress(hashlib.sha256(b"CREATE TABLE item (id int);").hexdigest(), steps, logs)
-    assert progress.confirms_completion(frozenset({hashlib.sha256(script).hexdigest()})) is expected
+    assert progress.confirms_completion("custom", script) is expected
 
 
 class TestJWTKeyMappingCascade:
@@ -1078,6 +1033,71 @@ class TestStripPrismaQueryParams:
         cleaned = ProxyExtrasDBManager._strip_prisma_query_params(url)
 
         assert self._query(cleaned) == {"sslmode": "verify-full", "sslrootcert": "/certs/ca.pem"}
+
+    @pytest.mark.parametrize("sslmode", ["", "&sslmode=require", "&sslmode=prefer"])
+    def test_strict_without_a_ca_uses_system_roots_and_checks_the_hostname(
+        self, sslmode: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from psycopg import pq
+
+        monkeypatch.setattr(pq, "version", lambda: 160000)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("APPDATA", str(tmp_path))
+        monkeypatch.delenv("PGSSLROOTCERT", raising=False)
+        url: Final = f"postgresql://writer/db?sslaccept=strict{sslmode}"
+
+        settings: Final = conninfo_to_dict(ProxyExtrasDBManager._strip_prisma_query_params(url))
+
+        assert settings["sslrootcert"] == "system"
+        assert settings["sslmode"] == "verify-full"
+
+    def test_older_libpq_uses_the_openssl_ca_file_for_strict_connections(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from psycopg import pq
+
+        bundle: Final = tmp_path / "bundle.pem"
+        bundle.touch()
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("APPDATA", str(tmp_path))
+        monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+        monkeypatch.delenv("PGSSLROOTCERT", raising=False)
+        monkeypatch.setattr(pq, "version", lambda: 150000)
+
+        url: Final = ProxyExtrasDBManager._strip_prisma_query_params("postgresql://writer/db?sslaccept=strict")
+        settings: Final = conninfo_to_dict(url)
+
+        assert settings["sslrootcert"] == str(bundle)
+        assert settings["sslmode"] == "verify-full"
+
+    def test_strict_preserves_an_installed_libpq_root_certificate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("APPDATA", str(tmp_path))
+        monkeypatch.delenv("PGSSLROOTCERT", raising=False)
+        user_root: Final = tmp_path / ("postgresql" if os.name == "nt" else ".postgresql") / "root.crt"
+        user_root.parent.mkdir()
+        user_root.touch()
+
+        url: Final = ProxyExtrasDBManager._strip_prisma_query_params("postgresql://writer/db?sslaccept=strict")
+        settings: Final = conninfo_to_dict(url)
+
+        assert settings["sslrootcert"] == str(user_root)
+        assert settings["sslmode"] == "verify-full"
+
+    def test_strict_honors_the_libpq_environment_root_and_preserves_client_credentials(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PGSSLROOTCERT", "/ca.pem")
+        url: Final = "postgresql://writer/db?sslaccept=strict&sslcert=/client.crt&sslkey=/client.key"
+
+        settings: Final = conninfo_to_dict(ProxyExtrasDBManager._strip_prisma_query_params(url))
+
+        assert settings.get("sslrootcert", os.environ["PGSSLROOTCERT"]) == "/ca.pem"
+        assert settings["sslmode"] == "verify-full"
+        assert settings["sslcert"] == "/client.crt"
+        assert settings["sslkey"] == "/client.key"
 
     def test_strict_with_tls_disabled_stays_off(self):
         url = "postgresql://writer/db?sslmode=disable&sslcert=/certs/ca.pem&sslaccept=strict"
@@ -1321,6 +1341,12 @@ class TestMigrationJobOwnedDrift:
             None,
             "postgresql://db/litellm?sslpassword=zq'7x",
             "postgresql://db/litellm?REDACTED",
+        ),
+        (
+            None,
+            "postgresql://db/litellm?%73slpassword=pa+ss%27word",
+            "Failed to decode private key with passphrase 'pa ss'word' (pa%20ss%27word)",
+            "Failed to decode private key with passphrase 'REDACTED' (REDACTED)",
         ),
         (
             None,
