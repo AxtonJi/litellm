@@ -22,7 +22,7 @@ use tokio_util::codec::Decoder;
 
 use crate::Error;
 use crate::interrupted::{Output, OutputCount, Recount};
-use crate::usage::{Metered, UsageContext, metered};
+use crate::usage::{Metered, UsageContext, meter_usage};
 
 /// The deployment facts Python's `Logging.response_cost_calculator` prices a call with, sent by the host with the call.
 /// A host sends none for a call Python prices another way (custom pricing, a pricing provider override), and the route
@@ -140,7 +140,11 @@ impl CallPricing {
         }
     }
 
-    fn priced(&self, metered: Metered, response_model: Option<String>) -> Option<PricedCost> {
+    fn price_metered(
+        &self,
+        metered: Metered,
+        response_model: Option<String>,
+    ) -> Option<PricedCost> {
         let service_tier = billable_tier(
             self.requested_tier.as_deref(),
             metered.served_tier.as_deref(),
@@ -167,8 +171,8 @@ impl CallPricing {
             .usage
             .clone()
             .and_then(|usage| serde_json::from_value::<MessagesUsage>(usage).ok())
-            .and_then(|usage| metered(&usage, self.context()).ok())
-            .and_then(|metered| self.priced(metered, Some(message.model.clone())))
+            .and_then(|usage| meter_usage(&usage, self.context()).ok())
+            .and_then(|metered| self.price_metered(metered, Some(message.model.clone())))
             .map_or(Cost::Deferred, |priced| Cost::Priced(Box::new(priced)))
     }
 
@@ -439,10 +443,10 @@ impl StreamWatch {
     /// stream ends. Python's assembled stream response drops the usage's `service_tier`, so the served tier never reaches
     /// its price and the request alone decides it
     fn settle(&mut self) {
-        if !self.delta_last || self.meter.settled().is_some() {
+        if !self.delta_last || self.meter.settled_cost().is_some() {
             return;
         }
-        if let Some(priced) = self.priced(self.usage.clone()) {
+        if let Some(priced) = self.price_stream_usage(self.usage.clone()) {
             self.meter.settle(priced);
         }
     }
@@ -451,13 +455,13 @@ impl StreamWatch {
     /// it: `message_start`'s input and cache tokens, with the output it generated counted the way `Output::tokens` says.
     /// One whose `message_delta` already came, and was followed by more content, keeps that reported output
     fn settle_interrupted(&mut self) {
-        if self.delta_last || self.failed || !self.read || self.meter.settled().is_some() {
+        if self.delta_last || self.failed || !self.read || self.meter.settled_cost().is_some() {
             return;
         }
         let output = match &self.recounting {
             Recounting::Off => return,
             Recounting::Reported => {
-                if let Some(priced) = self.priced(self.usage.clone()) {
+                if let Some(priced) = self.price_stream_usage(self.usage.clone()) {
                     self.meter.settle(priced);
                 }
                 return;
@@ -477,19 +481,19 @@ impl StreamWatch {
             .map(|(key, value)| (key.clone(), value.clone()))
             .chain([("output_tokens".to_owned(), Value::from(output_tokens))])
             .collect();
-        if let Some(priced) = self.priced(usage) {
+        if let Some(priced) = self.price_stream_usage(usage) {
             self.meter.settle(priced);
         }
     }
 
     /// The price of the stream's `usage`, with the output tokens it was priced at
-    fn priced(&self, usage: Map<String, Value>) -> Option<PricedCost> {
+    fn price_stream_usage(&self, usage: Map<String, Value>) -> Option<PricedCost> {
         let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
         let priced = serde_json::from_value::<MessagesUsage>(Value::Object(usage))
             .ok()
-            .and_then(|usage| metered(&usage, self.pricing.context()).ok())
+            .and_then(|usage| meter_usage(&usage, self.pricing.context()).ok())
             .and_then(|metered| {
-                self.pricing.priced(
+                self.pricing.price_metered(
                     Metered {
                         served_tier: None,
                         ..metered
@@ -549,11 +553,11 @@ impl StreamWatch {
             return None;
         };
         let read = MessagesUsage::deserialize(usage_value).ok()?;
-        let priced = metered(&read, UsageContext::default())
+        let priced = meter_usage(&read, UsageContext::default())
             .ok()
             .and_then(|metered| {
                 self.pricing
-                    .priced(metered, Some(self.pricing.request_model.clone()))
+                    .price_metered(metered, Some(self.pricing.request_model.clone()))
             })?;
         let cost = serde_json::Number::from_f64(priced.receipt.total)?;
         let usage: Map<String, Value> = usage
@@ -771,7 +775,7 @@ mod tests {
 
         assert_eq!(delivered.concat(), sse.as_bytes());
         let Some(expected) = case.expected else {
-            assert_eq!(meter.settled(), None);
+            assert_eq!(meter.settled_cost(), None);
             return;
         };
         let [call]: [PricedCall; 1] = recording.calls().try_into().unwrap();
@@ -782,7 +786,7 @@ mod tests {
         );
         assert_eq!(call.service_tier, None);
         assert_eq!(
-            meter.settled().unwrap().receipt.total,
+            meter.settled_cost().unwrap().receipt.total,
             total(&expected.usage)
         );
     }
@@ -923,7 +927,7 @@ mod tests {
         )
         .await;
 
-        let total = meter.settled().map(|priced| priced.receipt.total);
+        let total = meter.settled_cost().map(|priced| priced.receipt.total);
         assert!(
             total.is_some_and(|total| (total - python).abs() < 1e-12),
             "{total:?} != {python}"
@@ -1100,7 +1104,7 @@ mod tests {
 
         assert!(read.last().unwrap().starts_with(b"event: message_stop"));
         assert_eq!(
-            meter.settled().map(|priced| priced.receipt.total),
+            meter.settled_cost().map(|priced| priced.receipt.total),
             Some(total(&case.expected.unwrap().usage))
         );
         assert_eq!(recording.calls().len(), 1);
@@ -1125,7 +1129,7 @@ mod tests {
                 .await;
 
         assert!(delivered.last().unwrap().is_err());
-        assert_eq!(meter.settled(), None);
+        assert_eq!(meter.settled_cost(), None);
         assert!(recording.calls().is_empty());
     }
 
@@ -1191,7 +1195,7 @@ mod tests {
             .await;
         drop(delivered);
         meter
-            .settled()
+            .settled_cost()
             .map(|priced| (priced.receipt.total, priced.output_tokens))
     }
 
