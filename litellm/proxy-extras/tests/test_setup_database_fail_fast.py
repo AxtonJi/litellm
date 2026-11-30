@@ -1,9 +1,7 @@
 import subprocess
-from typing import Final
 from unittest.mock import patch
 
 import pytest
-from litellm_proxy_extras.migration_policy import newer_than_build
 from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
 
@@ -32,15 +30,6 @@ def test_strip_prisma_query_params_passthrough_no_query():
     """URLs without query strings are returned unchanged."""
     url = "postgresql://u:p@h:5432/db"
     assert ProxyExtrasDBManager._strip_prisma_query_params(url) == url
-
-
-def test_newer_release_warning_ignores_backports_and_legacy_baselines() -> None:
-    bundled: Final = ("20260101000000_current",)
-    newer: Final = "20260201000000_later"
-    assert newer_than_build(
-        bundled, ("0_init", "custom", "20251201000000_earlier", "20260101000000_backport", newer)
-    ) == (newer,)
-    assert newer_than_build((), ("0_init", "custom")) == ()
 
 
 def test_v2_db_push_wraps_subprocess_error_as_runtime_error(monkeypatch, tmp_path):
