@@ -155,7 +155,7 @@ pin to a specific tag for production:
 
 ## Migrations
 
-LiteLLM's proxy runs `prisma migrate deploy` at startup, but on first apply
+LiteLLM's proxy applies SQL migrations at startup, but on first apply
 the gateway/backend can race the empty database. Both stacks expose a
 one-off migration task that runs the `migrations` component of the same
 image:

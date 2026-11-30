@@ -16,7 +16,7 @@ Deploys the componentized LiteLLM proxy on GCP:
 - **Cloud Run v2** services for `gateway` (port 4000), `backend` (port 4001),
   and `ui` (port 3000). The gateway, backend, and migration job share a
   runtime service account. The UI uses a separate service account.
-- **Cloud Run Job** (`litellm-migrations`) that runs `prisma migrate deploy` through the `migrations` component of the same image
+- **Cloud Run Job** (`litellm-migrations`) that applies SQL migrations through the `migrations` component of the same image
 - **External global HTTP(S) load balancer** with serverless NEGs and a URL
   map mirroring the helm-chart ingress path routing:
   - LLM data-plane prefixes → `gateway`
@@ -128,7 +128,7 @@ Run v2's gcsfuse volume. `CONFIG_FILE_PATH` points at the mount path. A
 hash of the YAML rides along as an env var so an edit to `proxy_config`
 forces a new Cloud Run revision; without it the new file would sit in the
 bucket unread until the next unrelated revision rollover. The migrations
-job doesn't get the config (it only runs `prisma migrate deploy`).
+job doesn't get the config (it only applies SQL migrations).
 
 ```hcl
 proxy_config = {

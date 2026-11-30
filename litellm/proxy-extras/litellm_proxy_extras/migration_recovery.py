@@ -1,7 +1,6 @@
 import hashlib
 import re
 import subprocess
-import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +12,7 @@ from litellm_proxy_extras import prisma_toolchain
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras._redaction import _redact_credentials
 from litellm_proxy_extras.migration_lock import MigrationCoordinator
+from litellm_proxy_extras.sql_migrations import UNCONFIRMED_LOG, create_ledger
 
 if TYPE_CHECKING:
     import psycopg
@@ -52,17 +52,24 @@ def _migration_records(
             sql.SQL(
                 "SELECT id, checksum, applied_steps_count, coalesce(logs, '') AS logs, "
                 "finished_at IS NOT NULL AS finished FROM {} "
-                "WHERE migration_name = %s AND rolled_back_at IS NULL"
+                "WHERE migration_name = %s AND rolled_back_at IS NULL FOR UPDATE"
             ).format(sql.Identifier(schema, "_prisma_migrations")),
             (migration.parent.name,),
         ).fetchall()
     return tuple(records)
 
 
+def migration_script(directory: str, name: str) -> Path | None:
+    if Path(name).name != name or "\\" in name or name in ("", ".", ".."):
+        return None
+    path: Final = Path(directory) / "migrations" / name / "migration.sql"
+    return path if path.is_file() else None
+
+
 def recover_completed_migration(coordinator: MigrationCoordinator, schema: str, migration: Path) -> bool:
     """Finish a proven successful row without erasing its durable completion evidence.
 
-    The caller commits this checkpoint before running another Prisma command.
+    The caller commits the ledger update before attempting another migration.
     """
     from psycopg import sql
 
@@ -90,6 +97,35 @@ def recover_completed_migration(coordinator: MigrationCoordinator, schema: str, 
         raise RuntimeError("Could not complete the confirmed migration history row; retry startup.")
     logger.info("Completed migration %s using its successful SQL step and matching checksum", migration.parent.name)
     return True
+
+
+def recover_legacy_migration(
+    coordinator: MigrationCoordinator, schema: str, directory: str, name: str, started_at: str
+) -> None:
+    from psycopg import sql
+
+    migration: Final = migration_script(directory, name)
+    if migration is not None and recover_completed_migration(coordinator, schema, migration):
+        return
+    record: Final = sql.SQL(
+        "UPDATE {} SET rolled_back_at = now() WHERE migration_name = %s AND started_at = %s::timestamptz "
+        "AND applied_steps_count = 0 AND finished_at IS NULL AND rolled_back_at IS NULL "
+        "AND NOT starts_with(coalesce(logs, ''), %s)"
+    ).format(sql.Identifier(schema, "_prisma_migrations"))
+    result: Final = coordinator.connection.execute(record, (name, started_at, UNCONFIRMED_LOG))
+    if result.rowcount:
+        return
+    unfinished: Final = coordinator.connection.execute(
+        sql.SQL(
+            "SELECT 1 FROM {} WHERE migration_name = %s AND started_at = %s::timestamptz "
+            "AND finished_at IS NULL AND rolled_back_at IS NULL"
+        ).format(sql.Identifier(schema, "_prisma_migrations")),
+        (name, started_at),
+    ).fetchone()
+    if unfinished:
+        raise RuntimeError(
+            f"Migration {name} has SQL whose completion cannot be verified. Inspect its migration history."
+        )
 
 
 def migration_files(directory: Path) -> tuple[tuple[str, str], ...]:
@@ -131,45 +167,26 @@ def baseline_current_schema(
     if existing is not None and existing[0] is not None:
         return
     try:
-        prisma_toolchain.run_prisma(
+        prisma_toolchain.schema_diff(
+            prisma_command,
             (
-                prisma_command,
-                "migrate",
-                "diff",
                 "--from-schema-datasource",
                 str(migrations_dir / "schema.prisma"),
                 "--to-schema-datamodel",
                 str(migrations_dir / "schema.prisma"),
                 "--exit-code",
             ),
-            timeout=prisma_toolchain.prisma_command_timeout(),
-            env=prisma_env,
+            prisma_env,
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(
             "Cannot automatically baseline this database: its schema has not been verified to match this build. "
             "Establish the existing migration history before retrying. No schema reconciliation was performed. "
             "If using a transaction pooler, configure DIRECT_URL to reach the same database without the pooler. "
-            f"Schema verification detail: {exc.stderr}"
+            f"Schema verification detail: {_redact_credentials(str(exc.stderr))}"
         ) from exc
 
-    coordinator.check_connection()
-    ledger: Final = sql.Identifier(schema, "_prisma_migrations")
-    coordinator.connection.execute(
-        sql.SQL(
-            "CREATE TABLE {} (id varchar(36) PRIMARY KEY NOT NULL, checksum varchar(64) NOT NULL, "
-            "finished_at timestamptz, migration_name varchar(255) NOT NULL, logs text, rolled_back_at timestamptz, "
-            "started_at timestamptz NOT NULL DEFAULT now(), applied_steps_count integer NOT NULL DEFAULT 0)"
-        ).format(ledger)
-    )
-    with coordinator.connection.cursor() as cursor:
-        cursor.executemany(
-            sql.SQL(
-                "INSERT INTO {} (id, checksum, migration_name, logs, started_at, finished_at) "
-                "VALUES (%s, %s, %s, '', current_timestamp, current_timestamp)"
-            ).format(ledger),
-            tuple((str(uuid4()), checksum, name) for name, checksum in migrations),
-        )
+    record_baseline(coordinator.connection, schema, migrations)
     logger.warning(
         "Legacy migration history was missing. The existing Prisma schema matches this build; "
         "adopted %s packaged migrations as a baseline. No schema changes were applied, and "
@@ -177,6 +194,23 @@ def baseline_current_schema(
         "review any feature-specific backfill requirements.",
         len(migrations),
     )
+
+
+def record_baseline(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, migrations: tuple[tuple[str, str], ...]
+) -> None:
+    from psycopg import sql
+
+    ledger: Final = sql.Identifier(schema, "_prisma_migrations")
+    create_ledger(connection, schema)
+    with connection.cursor() as cursor:
+        cursor.executemany(
+            sql.SQL(
+                "INSERT INTO {} (id, checksum, migration_name, logs, started_at, finished_at) "
+                "VALUES (%s, %s, %s, '', current_timestamp, current_timestamp)"
+            ).format(ledger),
+            tuple((str(uuid4()), checksum, name) for name, checksum in migrations),
+        )
 
 
 _LINE_COMMENT_RE: Final = re.compile(r"--[^\n]*")
@@ -196,7 +230,7 @@ def roll_back_replayable_failed_migration(coordinator: MigrationCoordinator, sch
     `migrate deploy` applies the current file on its next pass. Either the file is now
     inert, or the row recorded an earlier shipped file listed in SUPERSEDED_CHECKSUMS
     whose index the migration job now builds. A failed run of the current file is left
-    for the operator. The caller commits this checkpoint before the next Prisma command.
+    for the operator. The caller commits this checkpoint before retrying.
     """
     from psycopg import sql
 
@@ -224,75 +258,3 @@ def roll_back_replayable_failed_migration(coordinator: MigrationCoordinator, sch
         migration.parent.name,
     )
     return True
-
-
-KILLED_SESSION_WAIT_SECONDS: Final = 30.0
-
-
-def roll_back_killed_migration(
-    database_url: str, schema: str, application_name: str, attempt_started: float
-) -> tuple[str, ...]:
-    """Roll back the history row of a migration that was still running when its `prisma migrate deploy`
-    was killed at the deploy time limit, and return its name.
-
-    Postgres keeps running a killed client's statement, so the session Prisma left behind can still
-    commit the migration once the lock it waits on is released. Every session named `application_name`
-    is terminated and confirmed gone before the row is touched, otherwise nothing is changed. The
-    caller holds Prisma's migration lock and `attempt_started` is its `time.monotonic()` from before
-    the deploy, so the unfinished row is the killed command's own.
-    """
-    try:
-        import psycopg
-    except ImportError:
-        return ()
-    from psycopg import sql
-
-    unchanged: Final = "Its migration history row was left unchanged."
-    try:
-        with psycopg.connect(database_url, connect_timeout=10, autocommit=True, client_encoding="utf8") as connection:
-            deadline: Final = time.monotonic() + KILLED_SESSION_WAIT_SECONDS
-            while _terminate_sessions(connection, application_name):
-                if time.monotonic() >= deadline:
-                    logger.warning(
-                        "The database session of the prisma migrate deploy that was stopped at its time limit "
-                        "is still running after %ss. %s",
-                        KILLED_SESSION_WAIT_SECONDS,
-                        unchanged,
-                    )
-                    return ()
-                time.sleep(0.2)
-            rolled_back: Final = connection.execute(
-                sql.SQL(
-                    "UPDATE {} SET rolled_back_at = current_timestamp "
-                    "WHERE finished_at IS NULL AND rolled_back_at IS NULL AND logs IS NULL "
-                    "AND applied_steps_count = 0 AND started_at >= current_timestamp - make_interval(secs => %s) "
-                    "RETURNING migration_name"
-                ).format(sql.Identifier(schema, "_prisma_migrations")),
-                (time.monotonic() - attempt_started,),
-            ).fetchall()
-    except psycopg.Error as exc:
-        logger.warning(
-            "Could not confirm that the database session of the prisma migrate deploy that was stopped at its "
-            "time limit is gone (%s). %s",
-            _redact_credentials(str(exc)).strip(),
-            unchanged,
-        )
-        return ()
-    names: Final = tuple(str(row[0]) for row in rolled_back)
-    for name in names:
-        logger.warning(
-            "Migration %s was still running when prisma migrate deploy was stopped at its time limit. "
-            "Its database session was ended and its migration history row was marked rolled back so it can be "
-            "applied again.",
-            name,
-        )
-    return names
-
-
-def _terminate_sessions(connection: "psycopg.Connection[tuple[object, ...]]", application_name: str) -> bool:
-    """Signal every other session named `application_name` to end, and say whether any was still there."""
-    return connection.execute(
-        "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
-        "WHERE datname = current_database() AND application_name = %s AND pid <> pg_backend_pid()",
-        (application_name,),
-    ).fetchone() != (0,)

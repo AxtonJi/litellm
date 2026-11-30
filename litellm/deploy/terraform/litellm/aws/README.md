@@ -12,7 +12,7 @@ Deploys the componentized LiteLLM proxy on AWS:
   - LLM data-plane prefixes (`/v1/chat/*`, `/v1/embeddings`, …) → `gateway`
   - UI assets (`/`, `/_next/*`, `/litellm-asset-prefix/*`, …) → `ui`
   - Everything else (management API: `/key/*`, `/user/*`, …) → `backend`
-- **One-off migration task** (`litellm-migrations`) that runs `prisma migrate deploy` through the `migrations` component of the same image
+- **One-off migration task** (`litellm-migrations`) that applies SQL migrations through the `migrations` component of the same image
 
 ## Bring your own networking, database, and Redis
 

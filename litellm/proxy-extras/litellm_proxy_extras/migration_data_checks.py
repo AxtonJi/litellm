@@ -1,5 +1,5 @@
 """Read-only checks that the rows already in the database can take the pending schema
-changes, run before `prisma migrate deploy` and before each request-log index build.
+changes, run before the SQL migrations and before each request-log index build.
 
 Postgres has a short list of schema statements that fail because of existing rows: a
 btree index whose entry for some row would not fit in a third of a page (2704 bytes on

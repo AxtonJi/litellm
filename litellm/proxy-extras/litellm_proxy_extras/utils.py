@@ -2,24 +2,29 @@ import glob
 import os
 import random
 import re
-import secrets
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, replace
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol
 
-from litellm_proxy_extras import prisma_toolchain
+from litellm_proxy_extras import prisma_toolchain, sql_migrations
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras._redaction import _redact_credentials
 from litellm_proxy_extras.migration_dry_run import dry_run
 from litellm_proxy_extras.migration_dry_run import report as dry_run_report
-from litellm_proxy_extras.migration_lock import held_migration_lock
+from litellm_proxy_extras.migration_lock import (
+    PRISMA_LOCK,
+    MigrationConnectionError,
+    MissingDatabase,
+    held_migration_lock,
+    migration_environment,
+    migration_lock,
+    missing_database,
+)
 from litellm_proxy_extras.prisma_toolchain import (
     PRISMA_COMMAND_TIMEOUT_ENV_VAR,
     PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR,
@@ -39,6 +44,7 @@ from litellm_proxy_extras.request_log_indexes import (
 if TYPE_CHECKING:
     import psycopg
     import psycopg.sql
+    from typing_extensions import LiteralString
 
 
 class LensCheckConnect(Protocol):
@@ -53,7 +59,7 @@ def str_to_bool(value: str | None) -> bool:
     return value.lower() in ("true", "1", "t", "y", "yes")
 
 
-def _get_prisma_env() -> dict:
+def _get_prisma_env() -> dict[str, str]:
     """Get environment variables for Prisma, handling offline mode if configured."""
     prisma_env = os.environ.copy()
     if str_to_bool(os.getenv("PRISMA_OFFLINE_MODE")):
@@ -112,34 +118,6 @@ LIBPQ_URL_PARAMS: Final = frozenset(
 )
 
 
-@dataclass(frozen=True)
-class _MigrateAttemptBudget:
-    """Independent bounds for failed attempts and Prisma lock contention."""
-
-    attempts_left: int
-    contention_seconds_left: float = 600.0
-
-    @property
-    def exhausted(self) -> bool:
-        return self.attempts_left <= 0
-
-    @property
-    def attempt_number(self) -> int:
-        return MAX_MIGRATE_DEPLOY_ATTEMPTS - self.attempts_left + 1
-
-    def spend(self) -> "_MigrateAttemptBudget":
-        return replace(self, attempts_left=self.attempts_left - 1)
-
-    def after_contention(self, elapsed: float) -> "_MigrateAttemptBudget":
-        remaining: Final = self.contention_seconds_left - elapsed
-        if remaining <= 0:
-            raise RuntimeError(
-                "Timed out waiting for Prisma's migration advisory lock. Check the running migration "
-                "or increase LITELLM_MIGRATION_LOCK_TIMEOUT."
-            )
-        return replace(self, contention_seconds_left=remaining)
-
-
 _SPEND_LOGS_ALTER_RE = re.compile(r'^ALTER\s+TABLE\s+"LiteLLM_SpendLogs"\s', re.IGNORECASE)
 _SPEND_LOGS_ARTIFACT_DROP_RE = re.compile(r'^DROP\s+TABLE\s+"LiteLLM_SpendLogs_[^"]*"', re.IGNORECASE)
 _SPEND_LOGS_PK_CLAUSE_RE = re.compile(
@@ -154,7 +132,7 @@ PARTITIONED_SPEND_LOGS_PUSH_ERROR = (
     "reconciles the database against schema.prisma, which declares the unpartitioned "
     'primary key ("request_id"), and Postgres rejects that rewrite with: unique '
     "constraint on partitioned table must include all partitioning columns. Start the "
-    "proxy without --use_prisma_db_push so it uses `prisma migrate deploy`, which only "
+    "proxy without --use_prisma_db_push so it uses the SQL migration runner, which only "
     "applies shipped migrations and leaves the partitioned primary key alone."
 )
 
@@ -281,65 +259,43 @@ class ProxyExtrasDBManager:
         return pkg_migrations_dir
 
     @staticmethod
-    def _create_baseline_migration(schema_path: str) -> bool:
-        """Create a baseline migration for an existing database"""
-        prisma_dir = ProxyExtrasDBManager._get_prisma_dir()
-        prisma_dir_path = Path(prisma_dir)
-        init_dir = prisma_dir_path / "migrations" / "0_init"
-
-        # Create migrations/0_init directory
-        init_dir.mkdir(parents=True, exist_ok=True)
-
-        database_url = os.getenv("DATABASE_URL")
+    def _migration_target() -> tuple[str, str]:
+        database_url: Final = os.environ.get("DATABASE_URL")
         if not database_url:
-            logger.error("DATABASE_URL not set")
-            return False
-        # Set up environment for offline mode if configured
-        prisma_env = _get_prisma_env()
+            raise RuntimeError("DATABASE_URL is required for migrations")
+        return (
+            ProxyExtrasDBManager._strip_prisma_query_params(os.environ.get("DIRECT_URL") or database_url),
+            ProxyExtrasDBManager._prisma_schema_param(database_url) or "public",
+        )
 
-        try:
-            # 1. Generate migration SQL file by comparing empty state to current db state
-            logger.info("Generating baseline migration...")
-            migration_file = init_dir / "migration.sql"
-            prisma_toolchain.run_prisma(
-                [
-                    _get_prisma_command(),
-                    "migrate",
-                    "diff",
-                    "--from-empty",
-                    "--to-url",
-                    database_url,
-                    "--script",
-                ],
-                stdout=open(migration_file, "w"),
-                timeout=prisma_command_timeout(),
-                env=prisma_env,
-            )
+    @staticmethod
+    def _deploy_sql_migrations(migrations_dir: str) -> int:
+        url, schema = ProxyExtrasDBManager._migration_target()
+        return sql_migrations.deploy(url, schema, Path(migrations_dir) / "migrations", prisma_migrate_deploy_timeout())
 
-            # 3. Mark the migration as applied since it represents current state
-            logger.info("Marking baseline migration as applied...")
-            prisma_toolchain.run_prisma(
-                [
-                    _get_prisma_command(),
-                    "migrate",
-                    "resolve",
-                    "--applied",
-                    "0_init",
-                ],
-                timeout=prisma_command_timeout(),
-                env=prisma_env,
-            )
+    @staticmethod
+    def _resolve_sql_migration(
+        migrations_dir: str, name: str, *, applied: bool, expected_started_at: str | None = None
+    ) -> None:
+        url, schema = ProxyExtrasDBManager._migration_target()
+        sql_migrations.resolve(
+            url,
+            schema,
+            Path(migrations_dir) / "migrations",
+            name,
+            applied=applied,
+            expected_started_at=expected_started_at,
+        )
 
-            return True
-        except subprocess.TimeoutExpired:
-            logger.warning("Migration timed out - the database might be under heavy load.")
-            return False
-        except subprocess.CalledProcessError as e:
-            logger.warning(
-                f"Error creating baseline migration: {_redact_command_error(e)}, "
-                f"{_redact_credentials(str(e.stderr))}, {_redact_credentials(str(e.stdout))}"
-            )
-            raise e
+    @staticmethod
+    def _create_baseline_migration(migrations_dir: str) -> None:
+        migration: Final = Path(migrations_dir) / "migrations" / "0_init" / "migration.sql"
+        migration.parent.mkdir(parents=True, exist_ok=True)
+        env: Final = migration_environment(_get_prisma_env())
+        result: Final = prisma_toolchain.schema_diff(
+            _get_prisma_command(), ("--from-empty", "--to-url", env["DATABASE_URL"], "--script"), env
+        )
+        migration.write_text(result.stdout, encoding="utf-8")
 
     @staticmethod
     def _get_migration_names(migrations_dir: str) -> list:
@@ -349,112 +305,20 @@ class ProxyExtrasDBManager:
         return [Path(p).parent.name for p in migration_paths]
 
     @staticmethod
-    def _roll_back_migration(migration_name: str):
-        """Mark a specific migration as rolled back"""
-        # Set up environment for offline mode if configured
-        prisma_env = _get_prisma_env()
-        prisma_toolchain.run_prisma(
-            [
-                _get_prisma_command(),
-                "migrate",
-                "resolve",
-                "--rolled-back",
-                migration_name,
-            ],
-            timeout=prisma_command_timeout(),
-            env=prisma_env,
-        )
-
-    @staticmethod
-    def _roll_back_migration_best_effort(migration_name: str) -> None:
-        """Mark a migration rolled back, tolerating a concurrent resolver
-        having already done it."""
-        try:
-            ProxyExtrasDBManager._roll_back_migration(migration_name)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            pass
-
-    @staticmethod
-    def _read_migration_ledger(query: str, params: tuple[str, ...]) -> "tuple[object, ...] | None":
-        database_url: Final = os.getenv("DATABASE_URL")
-        if not database_url:
-            return None
-
-        try:
-            import psycopg
-        except ImportError:
-            return None
-
+    def _failed_migration_recovered(migration_name: str, started_at: str) -> bool:
+        import psycopg
         from psycopg import sql
 
-        cleaned_url: Final = ProxyExtrasDBManager._strip_prisma_query_params(database_url)
-        ledger_table: Final = sql.SQL("{}.{}").format(
-            sql.Identifier(ProxyExtrasDBManager._prisma_schema_param(database_url) or "public"),
-            sql.Identifier("_prisma_migrations"),
-        )
-        try:
-            with psycopg.connect(cleaned_url, connect_timeout=10, autocommit=True, client_encoding="utf8") as conn:
-                row: Final = conn.execute(psycopg.sql.SQL(query).format(ledger_table), params).fetchone()
-        except (psycopg.OperationalError, psycopg.DatabaseError):
-            return None
-        return tuple(row) if row is not None else ()
-
-    @staticmethod
-    def _failed_migration_logs(migration_name: str, started_at: str) -> str | None:
-        row: Final = ProxyExtrasDBManager._read_migration_ledger(
-            "SELECT logs FROM {} WHERE migration_name = %s AND started_at = %s::timestamptz "
-            "AND finished_at IS NULL AND rolled_back_at IS NULL",
-            (migration_name, started_at),
-        )
-        if row is None:
-            return None
-        return row[0] if row and isinstance(row[0], str) else ""
-
-    @staticmethod
-    def _failed_migration_recovered(migration_name: str, started_at: str) -> bool:
-        row: Final = ProxyExtrasDBManager._read_migration_ledger(
+        url, schema = ProxyExtrasDBManager._migration_target()
+        query: Final = sql.SQL(
             "SELECT 1 FROM {} WHERE migration_name = %s AND started_at = %s::timestamptz "
-            "AND (finished_at IS NOT NULL OR rolled_back_at IS NOT NULL)",
-            (migration_name, started_at),
-        )
-        return bool(row)
-
-    @staticmethod
-    def _resolve_specific_migration(migration_name: str):
-        """Mark a specific migration as applied"""
-        prisma_env = _get_prisma_env()
-        prisma_toolchain.run_prisma(
-            [_get_prisma_command(), "migrate", "resolve", "--applied", migration_name],
-            timeout=prisma_command_timeout(),
-            env=prisma_env,
-        )
-
-    @staticmethod
-    def _is_permission_error(error_message: str) -> bool:
-        """
-        Check if the error message indicates a database permission error.
-
-        Permission errors should NOT be marked as applied, as the migration
-        did not actually execute successfully.
-
-        Args:
-            error_message: The error message from Prisma migrate
-
-        Returns:
-            bool: True if this is a permission error, False otherwise
-        """
-        permission_patterns = [
-            r"Database error code: 42501",  # PostgreSQL insufficient privilege
-            r"must be owner of table",
-            r"permission denied for schema",
-            r"permission denied for table",
-            r"must be owner of schema",
-        ]
-
-        for pattern in permission_patterns:
-            if re.search(pattern, error_message, re.IGNORECASE):
-                return True
-        return False
+            "AND (finished_at IS NOT NULL OR rolled_back_at IS NOT NULL)"
+        ).format(sql.Identifier(schema, "_prisma_migrations"))
+        try:
+            with psycopg.connect(url, connect_timeout=10, autocommit=True, client_encoding="utf8") as conn:
+                return conn.execute(query, (migration_name, started_at)).fetchone() is not None
+        except psycopg.Error:
+            return False
 
     @staticmethod
     def _is_idempotent_error(error_message: str) -> bool:
@@ -501,151 +365,58 @@ class ProxyExtrasDBManager:
         return filter_partitioned_spend_logs_diff(without_indexes)
 
     @staticmethod
-    def _resolve_all_migrations(migrations_dir: str, schema_path: str, mark_all_applied: bool = True):
-        """
-        1. Compare the current database state to schema.prisma and generate a migration for the diff.
-        2. Run prisma migrate deploy to apply any pending migrations.
-        3. Mark all existing migrations as applied.
-        """
-        database_url = os.getenv("DATABASE_URL")
-        if not database_url:
-            logger.error("DATABASE_URL not set")
-            return
-        # Prefer DIRECT_URL for schema introspection — pooler URLs (e.g. neon -pooler)
-        # do not support the extended query protocol required by prisma migrate diff.
-        diff_url = os.getenv("DIRECT_URL") or database_url
+    def _execute_in_schema(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, script: str) -> None:
+        from psycopg import sql
 
-        diff_dir = Path(tempfile.mkdtemp(prefix="litellm_migration_diff_"))
-        diff_sql_path = diff_dir / "migration.sql"
+        connection.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(schema)))
+        connection.execute("SELECT set_config('statement_timeout', %s, true)", (f"{prisma_command_timeout()}s",))
+        connection.execute(script.encode("utf-8"))
 
-        # 1. Generate migration SQL for the diff between DB and schema
-        try:
-            logger.info("Generating migration diff between DB and schema.prisma...")
-            with open(diff_sql_path, "w") as f:
-                prisma_toolchain.run_prisma(
-                    [
-                        _get_prisma_command(),
-                        "migrate",
-                        "diff",
-                        "--from-url",
-                        diff_url,
-                        "--to-schema-datamodel",
-                        schema_path,
-                        "--script",
-                    ],
-                    timeout=prisma_command_timeout(),
-                    stdout=f,
-                    env=_get_prisma_env(),
-                )
-        except subprocess.CalledProcessError as e:
-            logger.warning(f"Failed to generate migration diff: {e.stderr}")
-        except subprocess.TimeoutExpired:
-            logger.warning("Migration diff generation timed out.")
+    @staticmethod
+    def _execute_schema_sql(script: str) -> None:
+        import psycopg
 
-        # check if the migration was created
-        if not diff_sql_path.exists():
-            logger.warning(
-                "Migration diff was not created (prisma migrate diff failed — "
-                "likely a pooler URL). Falling back to direct SQL execution of "
-                "each migration file."
+        url, schema = ProxyExtrasDBManager._migration_target()
+        with psycopg.connect(url, connect_timeout=10, client_encoding="utf8") as connection:
+            ProxyExtrasDBManager._execute_in_schema(connection, schema, script)
+
+    @staticmethod
+    def _resolve_all_migrations(
+        migrations_dir: str, schema_path: str, mark_all_applied: bool = True, *, snapshot: bool = False
+    ) -> None:
+        import psycopg
+        from psycopg import sql
+
+        from litellm_proxy_extras.migration_recovery import migration_files, record_baseline
+
+        url, schema = ProxyExtrasDBManager._migration_target()
+        with migration_lock(url, PRISMA_LOCK) as coordinator:
+            if mark_all_applied:
+                ledger: Final = sql.Identifier(schema, "_prisma_migrations")
+                existing: Final = coordinator.connection.execute(
+                    "SELECT to_regclass(%s)", (ledger.as_string(coordinator.connection),)
+                ).fetchone()
+                if existing is not None and existing[0] is not None:
+                    return
+                if snapshot:
+                    ProxyExtrasDBManager._create_baseline_migration(migrations_dir)
+            env: Final = migration_environment(_get_prisma_env())
+            result: Final = prisma_toolchain.schema_diff(
+                _get_prisma_command(),
+                ("--from-url", env["DATABASE_URL"], "--to-schema-datamodel", schema_path, "--script"),
+                env,
             )
-            # Fall back: run each migration SQL file directly via prisma db execute.
-            # This works with pooler URLs (no schema introspection needed) and is
-            # safe to re-run because migrations use IF NOT EXISTS / IF EXISTS guards.
-            migration_files = sorted(Path(migrations_dir).glob("*/migration.sql"))
-            for mig_file in migration_files:
+            drift: Final = ProxyExtrasDBManager._filter_migration_job_owned_drift(result.stdout)
+            if drift.strip():
                 try:
-                    prisma_toolchain.run_prisma(
-                        [
-                            _get_prisma_command(),
-                            "db",
-                            "execute",
-                            "--file",
-                            str(mig_file),
-                            "--schema",
-                            schema_path,
-                        ],
-                        timeout=prisma_command_timeout(),
-                        env=_get_prisma_env(),
-                    )
-                    logger.info(f"Applied migration: {mig_file.parent.name}")
-                except subprocess.CalledProcessError as e:
-                    logger.warning(f"Failed to apply migration {mig_file.parent.name}: {e.stderr}")
-                except subprocess.TimeoutExpired:
-                    logger.warning(f"Migration {mig_file.parent.name} timed out.")
-            return
-        logger.info(f"Migration diff created at {diff_sql_path}")
-
-        filtered_sql: Final = ProxyExtrasDBManager._filter_migration_job_owned_drift(diff_sql_path.read_text())
-        diff_sql_path.write_text(filtered_sql)
-        if not filtered_sql.strip():
-            logger.info("Drift script is empty after filtering; nothing to apply")
-            if not mark_all_applied:
-                return
-            ProxyExtrasDBManager._mark_migrations_applied(migrations_dir)
-            return
-
-        # 2. Run prisma db execute to apply the migration
-        applied_ok = False
-        try:
-            logger.info("Running prisma db execute to apply the migration diff...")
-            result = prisma_toolchain.run_prisma(
-                [
-                    _get_prisma_command(),
-                    "db",
-                    "execute",
-                    "--file",
-                    str(diff_sql_path),
-                    "--schema",
-                    schema_path,
-                ],
-                timeout=prisma_command_timeout(),
-                env=_get_prisma_env(),
-            )
-            logger.info(f"prisma db execute stdout: {result.stdout}")
-            logger.info("✅ Migration diff applied successfully")
-            applied_ok = True
-        except subprocess.CalledProcessError as e:
-            logger.warning(f"Failed to apply migration diff: {e.stderr}")
-        except subprocess.TimeoutExpired:
-            logger.warning("Migration diff application timed out.")
-
-        # 3. Mark all migrations as applied
-        if not mark_all_applied:
-            return
-        if not applied_ok:
-            logger.warning(
-                "Drift script failed to apply; NOT marking migrations as "
-                "applied so a later migration run can retry them"
-            )
-            return
-        ProxyExtrasDBManager._mark_migrations_applied(migrations_dir)
+                    ProxyExtrasDBManager._execute_in_schema(coordinator.connection, schema, drift)
+                except psycopg.Error as exc:
+                    raise RuntimeError(f"Failed to apply schema drift: {_redact_credentials(str(exc))}") from None
+            if mark_all_applied:
+                record_baseline(coordinator.connection, schema, migration_files(Path(migrations_dir)))
 
     @staticmethod
-    def _mark_migrations_applied(migrations_dir: str) -> None:
-        migration_names = ProxyExtrasDBManager._get_migration_names(migrations_dir)
-        logger.info(f"Resolving {len(migration_names)} migrations")
-        for migration_name in migration_names:
-            try:
-                logger.info(f"Resolving migration: {migration_name}")
-                prisma_toolchain.run_prisma(
-                    [
-                        _get_prisma_command(),
-                        "migrate",
-                        "resolve",
-                        "--applied",
-                        migration_name,
-                    ],
-                    timeout=prisma_command_timeout(),
-                    env=_get_prisma_env(),
-                )
-                logger.debug(f"Resolved migration: {migration_name}")
-            except subprocess.CalledProcessError as e:
-                if "is already recorded as applied in the database." not in e.stderr:
-                    logger.warning(f"Failed to resolve migration {migration_name}: {e.stderr}")
-
-    @staticmethod
-    def _legacy_schema_object_exists(query: str, subject: str, connect: LensCheckConnect | None) -> bool:
+    def _legacy_schema_object_exists(query: "LiteralString", subject: str, connect: LensCheckConnect | None) -> bool:
         database_url: Final = os.environ.get("DATABASE_URL")
         if not database_url:
             return False
@@ -826,7 +597,9 @@ class ProxyExtrasDBManager:
         except ImportError:
             return
 
-        cleaned_url = ProxyExtrasDBManager._strip_prisma_query_params(database_url)
+        cleaned_url, schema = ProxyExtrasDBManager._migration_target()
+        from psycopg import sql
+
         known = set(ProxyExtrasDBManager._get_migration_names(migrations_dir))
 
         try:
@@ -837,8 +610,9 @@ class ProxyExtrasDBManager:
             with psycopg.connect(cleaned_url, connect_timeout=10, autocommit=True, client_encoding="utf8") as conn:
                 try:
                     rows = conn.execute(
-                        "SELECT migration_name FROM _prisma_migrations "
-                        "WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL"
+                        sql.SQL(
+                            "SELECT migration_name FROM {} WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL"
+                        ).format(sql.Identifier(schema, "_prisma_migrations"))
                     ).fetchall()
                 except psycopg.errors.UndefinedTable:
                     return
@@ -997,51 +771,37 @@ class ProxyExtrasDBManager:
     def _setup_database_v2(use_migrate: bool) -> bool:
         if not use_migrate:
             return ProxyExtrasDBManager._run_database_v2(False)
-        from litellm_proxy_extras.migration_lock import (
-            migration_environment,
-            migration_lock,
-            prisma_migration_lock,
-        )
         from litellm_proxy_extras.migration_recovery import (
             baseline_current_schema,
+            migration_script,
             recover_completed_migration,
-            roll_back_killed_migration,
             roll_back_replayable_failed_migration,
         )
 
-        database_url: Final = os.environ.get("DATABASE_URL")
-        if not database_url:
-            raise RuntimeError("DATABASE_URL is required for v2 migrations")
-        lock_url: Final = ProxyExtrasDBManager._strip_prisma_query_params(os.environ.get("DIRECT_URL") or database_url)
-        schema: Final = ProxyExtrasDBManager._prisma_schema_param(database_url) or "public"
+        lock_url, schema = ProxyExtrasDBManager._migration_target()
+        migrations_dir: Final = ProxyExtrasDBManager._get_prisma_dir()
 
         def recover_completed(name: str) -> bool:
-            if Path(name).name != name or "\\" in name:
-                return False
-            migration: Final = Path(os.getcwd()) / "migrations" / name / "migration.sql"
-            if not migration.is_file():
+            migration: Final = migration_script(migrations_dir, name)
+            if migration is None:
                 return False
             with migration_lock(lock_url) as coordinator:
                 return recover_completed_migration(
                     coordinator, schema, migration
                 ) or roll_back_replayable_failed_migration(coordinator, schema, migration)
 
-        def baseline_existing(migrations_dir: str) -> None:
+        def baseline_existing(directory: str) -> None:
             with migration_lock(lock_url) as coordinator:
                 baseline_current_schema(
                     coordinator,
                     schema,
-                    Path(migrations_dir),
+                    Path(directory),
                     _get_prisma_command(),
                     migration_environment(_get_prisma_env()),
                 )
 
-        def roll_back_killed(session_name: str, attempt_started: float) -> None:
-            roll_back_killed_migration(lock_url, schema, session_name, attempt_started)
-
-        while not ProxyExtrasDBManager._run_database_v2(
-            True, recover_completed, baseline_existing, lambda: prisma_migration_lock(lock_url), roll_back_killed
-        ):
+        ProxyExtrasDBManager._warn_if_db_ahead_of_head(migrations_dir)
+        while not ProxyExtrasDBManager._run_database_v2(True, recover_completed, baseline_existing, migrations_dir):
             continue
         return True
 
@@ -1049,291 +809,74 @@ class ProxyExtrasDBManager:
     def _run_database_v2(
         use_migrate: bool,
         recover_completed: Callable[[str], bool] = lambda name: False,
-        baseline_existing: "Callable[[str], None] | None" = None,
-        deploy_lock: Callable[[], AbstractContextManager[None]] = nullcontext,
-        roll_back_killed: Callable[[str, float], None] = lambda session_name, attempt_started: None,
+        baseline_existing: Callable[[str], None] | None = None,
+        directory: str | None = None,
     ) -> bool:
-        """
-        v2 migration resolver (opt-in via --use_v2_migration_resolver).
-
-        Runs `prisma migrate deploy`, baselines verified existing schemas,
-        and recovers confirmed SQL completion or reported deadlocks. It does
-        NOT call `_resolve_all_migrations` — the diff-and-force recovery that
-        caused schema thrashing when two LiteLLM versions contended for the
-        same DB during rolling deploys.
-
-        Ahead-of-HEAD state (DB has migrations newer than this build ships)
-        is logged as a warning, not a fatal error — users whose DBs got into
-        weird shapes from the old thrashing should still be able to start.
-
-        False requests a committed recovery checkpoint and another deploy
-        pass. True means every pending migration is complete.
-        """
-        migrations_dir = ProxyExtrasDBManager._get_prisma_dir()
-
+        migrations_dir: Final = directory or ProxyExtrasDBManager._get_prisma_dir()
         if not use_migrate:
-            ProxyExtrasDBManager.raise_if_lens_rename_pending()
-            ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
-            if ProxyExtrasDBManager.spend_logs_is_partitioned():
-                raise RuntimeError(PARTITIONED_SPEND_LOGS_PUSH_ERROR)
-            original_dir = os.getcwd()
-            os.chdir(migrations_dir)
             try:
-                prisma_toolchain.run_prisma(
-                    [_get_prisma_command(), "db", "push", "--accept-data-loss"],
-                    timeout=prisma_command_timeout(),
-                    env=_get_prisma_env(),
-                    stdout=None,
-                    stderr=None,
-                )
+                ProxyExtrasDBManager._push_schema(migrations_dir)
                 return True
-            except (
-                subprocess.CalledProcessError,
-                subprocess.TimeoutExpired,
-            ) as e:
-                # Re-raise as RuntimeError so proxy_cli.py's
-                # `except RuntimeError` catches it and exits cleanly.
-                raise RuntimeError(f"prisma db push failed.\n\nDetail: {e}") from e
-            finally:
-                os.chdir(original_dir)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError(f"prisma db push failed. Detail: {exc}") from exc
 
-        # Informational — never blocks.
-        ProxyExtrasDBManager._warn_if_db_ahead_of_head(migrations_dir)
-
-        original_dir = os.getcwd()
-        os.chdir(migrations_dir)
-        deploy_timeout = prisma_migrate_deploy_timeout()
-        from litellm_proxy_extras.migration_lock import migration_environment, migration_lock_timeout
-
-        migration_env: Final = migration_environment(_get_prisma_env())
-
-        budget = _MigrateAttemptBudget(
-            attempts_left=MAX_MIGRATE_DEPLOY_ATTEMPTS,
-            contention_seconds_left=migration_lock_timeout(),
-        )
-        try:
-            while not budget.exhausted:
-                attempt_started = time.monotonic()
-                try:
-                    result = ProxyExtrasDBManager._migrate_deploy_under_lock(
-                        migration_env, deploy_timeout, deploy_lock, roll_back_killed
-                    )
-                    logger.info(f"prisma migrate deploy stdout: {result.stdout}")
-                    return True
-
-                except subprocess.TimeoutExpired:
-                    logger.warning(
-                        "prisma migrate deploy attempt %s timed out after %ss, retrying. "
-                        "Raise %s if this database needs longer to apply its pending migrations.",
-                        budget.attempt_number,
-                        deploy_timeout,
-                        PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR,
-                    )
-                    next_budget = budget.spend()
-
-                except subprocess.CalledProcessError as e:
-                    if "P3005" in (e.stderr or "") and baseline_existing is not None:
-                        baseline_existing(migrations_dir)
-                        return False
-                    failed_migration = ProxyExtrasDBManager._v2_failed_migration_name(e.stderr or "")
-                    if failed_migration and recover_completed(failed_migration):
-                        return False
-                    next_budget = ProxyExtrasDBManager._budget_after_deploy_failure(
-                        e,
-                        budget,
-                        time.monotonic() - attempt_started,
-                        deploy_lock=deploy_lock,
-                    )
-
-                if next_budget.attempts_left < budget.attempts_left:
-                    time.sleep(random.randrange(5, 15))
-                budget = next_budget  # rebind-ok: the loop carries the budget from one migrate deploy pass to the next
-
-            raise RuntimeError(
-                f"Database migration failed after {MAX_MIGRATE_DEPLOY_ATTEMPTS} "
-                "attempts that made no progress (timeouts, lock timeouts or deadlock retries). "
-                "Check database connectivity, load and _prisma_migrations ledger state. "
-                "If a migration hit SET LOCAL lock_timeout, check for long-running transactions on the migrated tables. "
-                f"Raise {PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR} if the attempts timed out."
-            )
-        finally:
-            os.chdir(original_dir)
-
-    @staticmethod
-    def _migrate_deploy_under_lock(
-        migration_env: Mapping[str, str],
-        deploy_timeout: float,
-        deploy_lock: Callable[[], AbstractContextManager[None]],
-        roll_back_killed: Callable[[str, float], None],
-    ) -> "subprocess.CompletedProcess[str]":
-        from litellm_proxy_extras.migration_lock import tagged_environment
-
-        session_name: Final = f"litellm-migrate-{secrets.token_hex(8)}"
-        started: Final = time.monotonic()
-        with deploy_lock():
+        for attempt in range(MAX_MIGRATE_DEPLOY_ATTEMPTS):
             try:
-                return prisma_toolchain.run_prisma(
-                    [_get_prisma_command(), "migrate", "deploy"],
-                    timeout=deploy_timeout,
-                    env=tagged_environment(migration_env, session_name),
-                )
-            except subprocess.TimeoutExpired:
-                roll_back_killed(session_name, started)
-                raise
-
-    @staticmethod
-    def _v2_failed_migration_name(stderr: str) -> "str | None":
-        if "P3009" in stderr:
-            match = re.search(r"`(\d+_[^`\r\n]+)`", stderr)
-            return match.group(1) if match else None
-        if "P3018" in stderr:
-            match = re.search(r"Migration name: (\d+_[^\r\n]+)", stderr)
-            return match.group(1) if match else None
-        return None
-
-    @staticmethod
-    def _v2_failed_migration_started_at(stderr: str, migration_name: str) -> "str | None":
-        match: Final = re.search(rf"`{re.escape(migration_name)}` migration started at ([^\r\n]+?) failed", stderr)
-        return match.group(1) if match else None
-
-    @staticmethod
-    def _v2_roll_back_migration_best_effort(
-        migration_name: str,
-        deploy_lock: Callable[[], AbstractContextManager[None]] = nullcontext,
-    ) -> None:
-        from litellm_proxy_extras.migration_lock import migration_environment
-
-        try:
-            with deploy_lock():
-                prisma_toolchain.run_prisma(
-                    [_get_prisma_command(), "migrate", "resolve", "--rolled-back", migration_name],
-                    timeout=prisma_command_timeout(),
-                    env=migration_environment(_get_prisma_env()),
-                )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            pass
-
-    @staticmethod
-    def _budget_after_deploy_failure(
-        error: subprocess.CalledProcessError,
-        budget: "_MigrateAttemptBudget",
-        attempt_seconds: float = 0.0,
-        deploy_lock: Callable[[], AbstractContextManager[None]] = nullcontext,
-    ) -> "_MigrateAttemptBudget":
-        """Recover from one failed `prisma migrate deploy`, and price the pass.
-
-        Returns the budget the next pass runs under, or raises when the failure
-        is not one this resolver knows how to recover from.
-        """
-        stderr = error.stderr or ""
-
-        if "P3009" in stderr:
-            migration_name = ProxyExtrasDBManager._v2_failed_migration_name(stderr)
-            started_at: Final = (
-                ProxyExtrasDBManager._v2_failed_migration_started_at(stderr, migration_name) if migration_name else None
-            )
-            if migration_name and started_at:
-                ledger_logs: Final = ProxyExtrasDBManager._failed_migration_logs(migration_name, started_at)
-                if ledger_logs and _MIGRATION_DEADLOCK_MARKER in ledger_logs:
-                    logger.info(
-                        "Migration %s failed in a concurrent migrate deploy "
-                        "deadlock race, rolling its ledger row back and retrying",
-                        migration_name,
+                ProxyExtrasDBManager._deploy_sql_migrations(migrations_dir)
+                return True
+            except sql_migrations.ExistingSchema:
+                if baseline_existing is None:
+                    raise
+                baseline_existing(migrations_dir)
+                return False
+            except sql_migrations.UnfinishedMigration as exc:
+                if recover_completed(exc.name):
+                    return False
+                if _MIGRATION_DEADLOCK_MARKER in exc.logs or _MIGRATION_LOCK_TIMEOUT_MARKER in exc.logs:
+                    ProxyExtrasDBManager._resolve_sql_migration(
+                        migrations_dir, exc.name, applied=False, expected_started_at=exc.started_at
                     )
-                    ProxyExtrasDBManager._v2_roll_back_migration_best_effort(migration_name, deploy_lock)
-                    return budget.spend()
-                if ledger_logs and _MIGRATION_LOCK_TIMEOUT_MARKER in ledger_logs:
-                    logger.info(
-                        "Migration %s timed out waiting for a table lock, rolling its ledger row back and retrying",
-                        migration_name,
-                    )
-                    ProxyExtrasDBManager._v2_roll_back_migration_best_effort(migration_name, deploy_lock)
-                    return budget.spend()
-                if ProxyExtrasDBManager._failed_migration_recovered(migration_name, started_at):
-                    logger.info(
-                        "Migration %s started at %s was already rolled back or completed by a concurrent "
-                        "migrate deploy, retrying",
-                        migration_name,
-                        started_at,
-                    )
-                    return budget.spend()
-            raise RuntimeError(
-                "Migration completion could not be verified. LiteLLM startup has stopped.\n\n"
-                f"Prisma migration history (migration name and start time):\n{stderr}\n\n"
-                "A migration has a start record but no successful completion record. "
-                "LiteLLM cannot determine whether its SQL committed from this record alone. "
-                "Startup stopped to avoid repeating or skipping database changes.\n\n"
-                "Before resolving, stop other migration runners and inspect _prisma_migrations, "
-                "the named migration.sql from this build, database logs, and the actual database objects and data. "
-                "Use the same database and this build's schema and migration files for recovery:\n"
-                "- Only after verifying every migration change is present, run "
-                "prisma migrate resolve --applied <migration_name>, then retry startup.\n"
-                "- Only after verifying no migration changes remain (or fully undoing partial changes), run "
-                "prisma migrate resolve --rolled-back <migration_name>, then retry startup. "
-                "This command updates history; it does not undo SQL.\n"
-                "Replace <migration_name> with the reported name. If the outcome remains uncertain, "
-                "leave migration history unchanged and contact your database administrator. "
-                "Repeated restarts alone will not resolve this state."
-            ) from error
-
-        if "P3018" in stderr:
-            if ProxyExtrasDBManager._is_permission_error(stderr):
-                raise RuntimeError(
-                    "Database migration failed due to insufficient "
-                    "permissions. Please grant the required privileges "
-                    f"and retry.\n\nPrisma error:\n{stderr}"
-                ) from error
-
-            migration_name = ProxyExtrasDBManager._v2_failed_migration_name(stderr)
-            if migration_name and _MIGRATION_DEADLOCK_MARKER in stderr:
-                logger.info(
-                    "Migration %s deadlocked against a concurrent migrate deploy, "
-                    "rolling its ledger row back and retrying",
-                    migration_name,
-                )
-                ProxyExtrasDBManager._v2_roll_back_migration_best_effort(migration_name, deploy_lock)
-                return budget.spend()
-
-            if migration_name and _MIGRATION_LOCK_TIMEOUT_MARKER in stderr:
-                ProxyExtrasDBManager._log_migration_lock_holders(migration_name)
+                elif not ProxyExtrasDBManager._failed_migration_recovered(exc.name, exc.started_at):
+                    raise RuntimeError(
+                        "Migration completion could not be verified. LiteLLM startup has stopped.\n\n"
+                        f"The `{exc.name}` migration started at {exc.started_at} failed.\n\n"
+                        "A migration has a start record but no successful completion record. "
+                        "LiteLLM cannot determine whether its SQL committed from this record alone. "
+                        "Startup stopped to avoid repeating or skipping database changes.\n\n"
+                        "Before resolving, stop other migration runners and inspect _prisma_migrations, "
+                        "the named migration.sql from this build, database logs, and the actual database objects and data. "
+                        "Use the same database and this build's schema and migration files for recovery:\n"
+                        "- Only after verifying every migration change is present, run "
+                        "prisma migrate resolve --applied <migration_name>, then retry startup.\n"
+                        "- Only after verifying no migration changes remain (or fully undoing partial changes), run "
+                        "prisma migrate resolve --rolled-back <migration_name>, then retry startup. "
+                        "This command updates history; it does not undo SQL.\n"
+                        "If the outcome remains uncertain, leave migration history unchanged and contact your database "
+                        "administrator. Repeated restarts alone will not resolve this state."
+                    ) from exc
+            except sql_migrations.MigrationFailed as exc:
+                if exc.sqlstate == "42501":
+                    raise RuntimeError(f"Database migration failed due to insufficient permissions. {exc}") from exc
+                if exc.sqlstate == "55P03":
+                    logger.warning("Migration %s timed out waiting for a table lock", exc.name)
+                    ProxyExtrasDBManager._log_migration_lock_holders(exc.name)
+                if exc.sqlstate not in ("55P03", "40P01", "57014"):
+                    if recover_completed(exc.name):
+                        return False
+                    raise RuntimeError(f"Database migration failed and cannot be auto-recovered. {exc}") from exc
                 logger.warning(
-                    "Migration %s timed out waiting for a table lock after hitting SET LOCAL lock_timeout, rolling "
-                    "its ledger row back and retrying. Check for long-running transactions on the migrated tables.",
-                    migration_name,
+                    "Retrying migration %s after PostgreSQL error %s: %s", exc.name, exc.sqlstate, exc.detail
                 )
-                ProxyExtrasDBManager._v2_roll_back_migration_best_effort(migration_name, deploy_lock)
-                return budget.spend()
-
-            raise RuntimeError(
-                "Database migration failed and cannot be auto-recovered. "
-                f"Manual intervention required.\n\nPrisma error:\n{stderr}"
-            ) from error
-
-        if _MIGRATION_DEADLOCK_MARKER in stderr:
-            logger.info(
-                "prisma migrate deploy attempt %s deadlocked against a concurrent migrate deploy, retrying",
-                budget.attempt_number,
-            )
-            return budget.spend()
-
-        if _MIGRATION_LOCK_TIMEOUT_MARKER in stderr:
-            logger.info(
-                "Waiting for the advisory lock held by another Prisma migration; "
-                "contention does not spend a migration failure attempt"
-            )
-            return budget.after_contention(attempt_seconds)
-
-        if "P1002" in stderr and "advisory lock" in stderr:
-            logger.info(
-                "Waiting for the advisory lock held by another Prisma migration; "
-                "contention does not spend a migration failure attempt"
-            )
-            return budget.after_contention(attempt_seconds)
-
+            except TimeoutError:
+                logger.warning("SQL migration attempt %s timed out", attempt + 1)
+            if attempt + 1 < MAX_MIGRATE_DEPLOY_ATTEMPTS:
+                time.sleep(random.randrange(5, 15))
         raise RuntimeError(
-            "Database migration failed and cannot be auto-recovered. "
-            f"Manual intervention required.\n\nPrisma error:\n{stderr}"
-        ) from error
+            f"Database migration failed after {MAX_MIGRATE_DEPLOY_ATTEMPTS} attempts that made no progress. "
+            "Check database connectivity, load and _prisma_migrations ledger state. "
+            "If a migration hit SET LOCAL lock_timeout, check for long-running transactions on the migrated tables. "
+            f"Raise {PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR} if the attempts timed out."
+        )
 
     @staticmethod
     def _log_migration_lock_holders(migration_name: str) -> None:
@@ -1399,29 +942,6 @@ class ProxyExtrasDBManager:
             )
 
     @staticmethod
-    def _mark_migration_applied(name: str) -> None:
-        """Roll a failed ledger row back if it is still there, then mark it applied."""
-        try:
-            ProxyExtrasDBManager._roll_back_migration(name)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            pass  # may already be rolled-back
-        try:
-            ProxyExtrasDBManager._resolve_specific_migration(name)
-        except (
-            subprocess.CalledProcessError,
-            subprocess.TimeoutExpired,
-        ) as resolve_err:
-            # We're called from inside an `except CalledProcessError` handler —
-            # re-raising CalledProcessError from here would escape as itself,
-            # bypassing proxy_cli.py's `except RuntimeError`.
-            raise RuntimeError(
-                f"Failed to mark migration {name} as applied "
-                f"after idempotent recovery. Manual "
-                f"intervention may be required.\n\n"
-                f"Detail: {resolve_err}"
-            ) from resolve_err
-
-    @staticmethod
     def apply_replica_identity_full_if_requested() -> bool:
         """
         Re-assert REPLICA IDENTITY FULL on LiteLLM's tables when the operator
@@ -1437,26 +957,12 @@ class ProxyExtrasDBManager:
         """
         if not str_to_bool(os.getenv(REPLICA_IDENTITY_FULL_ENV_VAR)):
             return False
-        try:
-            schema_path = ProxyExtrasDBManager._get_prisma_dir() + "/schema.prisma"
-            prisma_command = _get_prisma_command()
-            prisma_env = _get_prisma_env()
-        except OSError as e:
-            logger.error(
-                "Could not resolve the migrations directory for the REPLICA IDENTITY FULL step, skipping it. Error: %s",
-                e,
-            )
-            return False
-        return apply_replica_identity_full(
-            schema_path=schema_path,
-            prisma_command=prisma_command,
-            prisma_env=prisma_env,
-        )
+        return apply_replica_identity_full(ProxyExtrasDBManager._execute_schema_sql)
 
     @staticmethod
     def setup_database(use_migrate: bool = False, use_v2_resolver: bool = False) -> bool:
         """
-        Set up the database using either prisma migrate or prisma db push
+        Apply the packaged SQL migrations or push schema.prisma.
         Uses migrations from litellm-proxy-extras package
 
         The request-log indexes in `REQUEST_LOG_INDEXES` are not built here: the
@@ -1465,7 +971,7 @@ class ProxyExtrasDBManager:
         once it is ready to serve.
 
         Args:
-            use_migrate: Whether to use prisma migrate instead of db push
+            use_migrate: Whether to apply SQL migrations instead of db push
             use_v2_resolver: Opt into the v2 migration resolver (safer during
                 rolling deploys; does not run the diff-and-force recovery
                 that causes schema thrashing). Defaults to False for
@@ -1474,7 +980,8 @@ class ProxyExtrasDBManager:
         Returns:
             bool: True if setup was successful, False otherwise
         """
-        ensure_prisma_toolchain(prisma_command=_get_prisma_command(), prisma_env=_get_prisma_env())
+        if not use_migrate:
+            ensure_prisma_toolchain(prisma_command=_get_prisma_command(), prisma_env=_get_prisma_env())
         migrated = ProxyExtrasDBManager._run_migrations(use_migrate=use_migrate, use_v2_resolver=use_v2_resolver)
         if not migrated:
             return False
@@ -1496,19 +1003,16 @@ class ProxyExtrasDBManager:
                 "migrations this build ships, and the proxy only baselines onto the packaged history."
             )
         try:
-            prisma_toolchain.run_prisma(
+            prisma_toolchain.schema_diff(
+                _get_prisma_command(),
                 (
-                    _get_prisma_command(),
-                    "migrate",
-                    "diff",
                     "--from-schema-datasource",
                     str(prisma_dir / "schema.prisma"),
                     "--to-schema-datamodel",
                     str(prisma_dir / "schema.prisma"),
                     "--exit-code",
                 ),
-                timeout=prisma_toolchain.prisma_command_timeout(),
-                env=migration_environment(_get_prisma_env()),
+                migration_environment(_get_prisma_env()),
             )
         except subprocess.CalledProcessError as exc:
             diff: Final = str(exc.stdout or exc.stderr or exc).strip()
@@ -1585,218 +1089,121 @@ class ProxyExtrasDBManager:
         return thread
 
     @staticmethod
+    def _push_schema(migrations_dir: str) -> None:
+        ProxyExtrasDBManager.raise_if_lens_rename_pending()
+        ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
+        if ProxyExtrasDBManager.spend_logs_is_partitioned():
+            raise RuntimeError(PARTITIONED_SPEND_LOGS_PUSH_ERROR)
+        prisma_toolchain.run_prisma(
+            [
+                _get_prisma_command(),
+                "db",
+                "push",
+                "--accept-data-loss",
+                "--schema",
+                str(Path(migrations_dir) / "schema.prisma"),
+            ],
+            timeout=prisma_command_timeout(),
+            stdout=None,
+            stderr=None,
+            env=_get_prisma_env(),
+        )
+
+    @staticmethod
+    def _create_missing_database(name: str) -> None:
+        import psycopg
+        from psycopg import sql
+
+        url, _ = ProxyExtrasDBManager._migration_target()
+
+        def maintenance_connection() -> psycopg.Connection[tuple[object, ...]]:
+            if name != "postgres":
+                try:
+                    return psycopg.connect(url, dbname="postgres", connect_timeout=10, autocommit=True)
+                except psycopg.Error as exc:
+                    if missing_database(exc) != "postgres":
+                        raise
+            return psycopg.connect(url, dbname="template1", connect_timeout=10, autocommit=True)
+
+        try:
+            with maintenance_connection() as admin:
+                if admin.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone():
+                    return
+                try:
+                    admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+                except (psycopg.errors.DuplicateDatabase, psycopg.errors.UniqueViolation):
+                    if admin.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone() is None:
+                        raise
+        except psycopg.Error as exc:
+            raise MigrationConnectionError(_redact_credentials(str(exc))) from None
+
+    @staticmethod
+    def _legacy_deploy(migrations_dir: str) -> bool:
+        schema_path: Final = str(Path(migrations_dir) / "schema.prisma")
+        try:
+            applied: Final = ProxyExtrasDBManager._deploy_sql_migrations(migrations_dir)
+        except MissingDatabase as exc:
+            ProxyExtrasDBManager._create_missing_database(exc.name)
+            return False
+        except sql_migrations.ExistingSchema:
+            ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
+            ProxyExtrasDBManager._resolve_all_migrations(migrations_dir, schema_path, snapshot=True)
+            return False
+        except sql_migrations.UnfinishedMigration as exc:
+            from litellm_proxy_extras.migration_recovery import recover_legacy_migration
+
+            url, schema = ProxyExtrasDBManager._migration_target()
+            with migration_lock(url, PRISMA_LOCK) as coordinator:
+                recover_legacy_migration(coordinator, schema, migrations_dir, exc.name, exc.started_at)
+            return False
+        except sql_migrations.MigrationFailed as exc:
+            if exc.sqlstate == "42501":
+                ProxyExtrasDBManager._resolve_sql_migration(migrations_dir, exc.name, applied=False)
+                raise RuntimeError(f"Migration {exc.name} failed due to insufficient permissions. {exc}") from exc
+            if not ProxyExtrasDBManager._is_idempotent_error(exc.detail):
+                raise
+            ProxyExtrasDBManager._resolve_all_migrations(migrations_dir, schema_path, mark_all_applied=False)
+            ProxyExtrasDBManager._resolve_sql_migration(migrations_dir, exc.name, applied=True)
+            return False
+        if applied:
+            ProxyExtrasDBManager._resolve_all_migrations(migrations_dir, schema_path, mark_all_applied=False)
+        return True
+
+    @staticmethod
+    def _log_legacy_failure(
+        exc: subprocess.CalledProcessError | sql_migrations.MigrationFailed, remaining: int
+    ) -> None:
+        detail: Final = (
+            f"{_redact_command_error(exc)}. {_redact_credentials(str(exc.stderr))}"
+            if isinstance(exc, subprocess.CalledProcessError)
+            else f"P3018: {exc}"
+        )
+        retry: Final = f" Retrying... ({remaining} attempts left)" if remaining else ""
+        logger.error("The process failed to execute. Details: %s.%s", detail, retry)
+
+    @staticmethod
     def _run_migrations(use_migrate: bool, use_v2_resolver: bool) -> bool:
         if use_v2_resolver:
-            logger.info("Using v2 migration resolver (--use_v2_migration_resolver)")
             return ProxyExtrasDBManager._setup_database_v2(use_migrate=use_migrate)
-
-        schema_path = ProxyExtrasDBManager._get_prisma_dir() + "/schema.prisma"
-        for attempt in range(4):
-            original_dir = os.getcwd()
-            migrations_dir = ProxyExtrasDBManager._get_prisma_dir()
-            os.chdir(migrations_dir)
-
+        directory: Final = ProxyExtrasDBManager._get_prisma_dir()
+        for attempt in range(MAX_MIGRATE_DEPLOY_ATTEMPTS):
             try:
-                if use_migrate:
-                    logger.info("Running prisma migrate deploy")
-                    try:
-                        # Set migrations directory for Prisma
-                        result = prisma_toolchain.run_prisma(
-                            [_get_prisma_command(), "migrate", "deploy"],
-                            timeout=prisma_migrate_deploy_timeout(),
-                            env=_get_prisma_env(),
-                        )
-                        logger.info(f"prisma migrate deploy stdout: {result.stdout}")
-
-                        logger.info("prisma migrate deploy completed")
-
-                        # Skip sanity check when deploy reports no pending migrations —
-                        # DB already matches schema, no drift to correct.
-                        if "No pending migrations to apply" in result.stdout:
-                            logger.info("No pending migrations — skipping post-migration sanity check")
-                            return True
-
-                        # Run sanity check to ensure DB matches schema
-                        logger.info("Running post-migration sanity check...")
-                        ProxyExtrasDBManager._resolve_all_migrations(
-                            migrations_dir, schema_path, mark_all_applied=False
-                        )
-                        logger.info("✅ Post-migration sanity check completed")
-                        return True
-                    except subprocess.CalledProcessError as e:
-                        stderr: Final = str(e.stderr or "")
-                        logger.info(f"prisma db error: {stderr}, e: {e.stdout}")
-                        if "P3009" in stderr:
-                            # Extract the failed migration name from the error message
-                            migration_match = re.search(r"`(\d+_.*)` migration", stderr)
-                            if migration_match:
-                                failed_migration = migration_match.group(1)
-                                if ProxyExtrasDBManager._is_idempotent_error(stderr):
-                                    logger.info(
-                                        f"Migration {failed_migration} failed due to idempotent error (e.g., column already exists), resolving as applied"
-                                    )
-                                    try:
-                                        ProxyExtrasDBManager._roll_back_migration(failed_migration)
-                                    except (
-                                        subprocess.CalledProcessError,
-                                        subprocess.TimeoutExpired,
-                                    ) as rollback_err:
-                                        logger.warning(
-                                            f"Failed to roll back migration {failed_migration}: {rollback_err}. "
-                                            f"It may already be in a rolled-back state."
-                                        )
-                                    try:
-                                        ProxyExtrasDBManager._resolve_specific_migration(failed_migration)
-                                        logger.info(
-                                            f"✅ Migration {failed_migration} resolved, retrying to apply remaining migrations"
-                                        )
-                                    except (
-                                        subprocess.CalledProcessError,
-                                        subprocess.TimeoutExpired,
-                                    ) as resolve_err:
-                                        logger.warning(f"Failed to resolve migration {failed_migration}: {resolve_err}")
-                                    # Apply any schema drift not covered by the marked-as-applied migration
-                                    ProxyExtrasDBManager._resolve_all_migrations(
-                                        migrations_dir,
-                                        schema_path,
-                                        mark_all_applied=False,
-                                    )
-                                else:
-                                    logger.info(f"Found failed migration: {failed_migration}, marking as rolled back")
-                                    # Mark the failed migration as rolled back
-                                    prisma_toolchain.run_prisma(
-                                        [
-                                            _get_prisma_command(),
-                                            "migrate",
-                                            "resolve",
-                                            "--rolled-back",
-                                            failed_migration,
-                                        ],
-                                        timeout=prisma_command_timeout(),
-                                        env=_get_prisma_env(),
-                                    )
-                                    logger.info(f"✅ Migration {failed_migration} marked as rolled back... retrying")
-                        elif "P3005" in stderr and "database schema is not empty" in stderr:
-                            logger.info(
-                                "Database schema is not empty, creating baseline migration. In read-only file system, please set an environment variable `LITELLM_MIGRATION_DIR` to a writable directory to enable migrations. Learn more - https://docs.litellm.ai/docs/proxy/prod#read-only-file-system"
-                            )
-                            ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
-                            ProxyExtrasDBManager._create_baseline_migration(schema_path)
-                            logger.info("Baseline migration created, resolving all migrations")
-                            ProxyExtrasDBManager._resolve_all_migrations(migrations_dir, schema_path)
-                            logger.info("✅ All migrations resolved.")
-                            return True
-                        elif "P3018" in stderr:
-                            # Check if this is a permission error or idempotent error
-                            if ProxyExtrasDBManager._is_permission_error(stderr):
-                                # Permission errors should NOT be marked as applied
-                                # Extract migration name for logging
-                                migration_match = re.search(r"Migration name: (\d+_.*)", stderr)
-                                migration_name = migration_match.group(1) if migration_match else "unknown"
-
-                                logger.error(
-                                    f"❌ Migration {migration_name} failed due to insufficient permissions. "
-                                    f"Please check database user privileges. Error: {stderr}"
-                                )
-
-                                # Mark as rolled back and exit with error
-                                if migration_match:
-                                    try:
-                                        ProxyExtrasDBManager._roll_back_migration(migration_name)
-                                        logger.info(f"Migration {migration_name} marked as rolled back")
-                                    except Exception as rollback_error:
-                                        logger.warning(f"Failed to mark migration as rolled back: {rollback_error}")
-
-                                # Re-raise the error to prevent silent failures
-                                raise RuntimeError(
-                                    f"Migration failed due to permission error. Migration {migration_name} "
-                                    f"was NOT applied. Please grant necessary database permissions and retry."
-                                ) from e
-
-                            elif ProxyExtrasDBManager._is_idempotent_error(stderr):
-                                # Idempotent errors mean the migration has effectively been applied
-                                logger.info(
-                                    "Migration failed due to idempotent error (e.g., column already exists), "
-                                    "resolving as applied"
-                                )
-                                # Extract the migration name from the error message
-                                migration_match = re.search(r"Migration name: (\d+_.*)", stderr)
-                                if migration_match:
-                                    migration_name = migration_match.group(1)
-                                    try:
-                                        logger.info(f"Rolling back migration {migration_name}")
-                                        ProxyExtrasDBManager._roll_back_migration(migration_name)
-                                    except (
-                                        subprocess.CalledProcessError,
-                                        subprocess.TimeoutExpired,
-                                    ) as rollback_err:
-                                        logger.warning(
-                                            f"Failed to roll back migration {migration_name}: {rollback_err}. "
-                                            f"It may already be in a rolled-back state."
-                                        )
-                                    try:
-                                        logger.info(
-                                            f"Resolving migration {migration_name} that failed "
-                                            f"due to existing schema objects"
-                                        )
-                                        ProxyExtrasDBManager._resolve_specific_migration(migration_name)
-                                        logger.info(
-                                            f"✅ Migration {migration_name} resolved, "
-                                            f"retrying to apply remaining migrations"
-                                        )
-                                    except (
-                                        subprocess.CalledProcessError,
-                                        subprocess.TimeoutExpired,
-                                    ) as resolve_err:
-                                        logger.warning(f"Failed to resolve migration {migration_name}: {resolve_err}")
-                                    # Apply any schema drift not covered by the marked-as-applied migration
-                                    ProxyExtrasDBManager._resolve_all_migrations(
-                                        migrations_dir,
-                                        schema_path,
-                                        mark_all_applied=False,
-                                    )
-                            else:
-                                # Unknown P3018 error - log and re-raise for safety
-                                logger.warning(
-                                    f"P3018 error encountered but could not classify "
-                                    f"as permission or idempotent error. "
-                                    f"Error: {stderr}"
-                                )
-                                raise
-                        else:
-                            logger.error(
-                                "prisma migrate deploy failed with an error the resolver does not handle: "
-                                f"{_redact_credentials(stderr)}"
-                            )
-                else:
-                    if ProxyExtrasDBManager.spend_logs_is_partitioned():
-                        raise RuntimeError(PARTITIONED_SPEND_LOGS_PUSH_ERROR)
-                    # Use prisma db push with increased timeout
-                    ProxyExtrasDBManager.raise_if_lens_rename_pending()
-                    ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
-                    prisma_toolchain.run_prisma(
-                        [_get_prisma_command(), "db", "push", "--accept-data-loss"],
-                        timeout=prisma_command_timeout(),
-                        stdout=None,
-                        stderr=None,
-                        env=_get_prisma_env(),
-                    )
+                if not use_migrate:
+                    ProxyExtrasDBManager._push_schema(directory)
                     return True
-            except subprocess.TimeoutExpired:
+                if ProxyExtrasDBManager._legacy_deploy(directory):
+                    return True
+                continue
+            except (TimeoutError, subprocess.TimeoutExpired):
                 logger.error(
                     "Attempt %s timed out. Raise %s if this database needs longer to apply its schema.",
                     attempt + 1,
                     PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR if use_migrate else PRISMA_COMMAND_TIMEOUT_ENV_VAR,
                 )
+            except MigrationConnectionError as exc:
+                logger.error("%s", _redact_credentials(str(exc)))
+            except (subprocess.CalledProcessError, sql_migrations.MigrationFailed) as exc:
+                ProxyExtrasDBManager._log_legacy_failure(exc, MAX_MIGRATE_DEPLOY_ATTEMPTS - attempt - 1)
+            if attempt + 1 < MAX_MIGRATE_DEPLOY_ATTEMPTS:
                 time.sleep(random.randrange(5, 15))
-            except subprocess.CalledProcessError as e:
-                attempts_left = 3 - attempt
-                retry_msg = f" Retrying... ({attempts_left} attempts left)" if attempts_left > 0 else ""
-                stderr_detail: Final = f" stderr: {_redact_credentials(str(e.stderr))}" if e.stderr else ""
-                logger.error(
-                    f"The process failed to execute. Details: {_redact_command_error(e)}.{stderr_detail}{retry_msg}"
-                )
-                time.sleep(random.randrange(5, 15))
-            finally:
-                os.chdir(original_dir)
         return False

@@ -4,6 +4,10 @@ This is a runbook for creating and running database migrations for the LiteLLM p
 
 > **AI AGENTS / ASSISTANTS:** If the script refuses with either a "STALE BRANCH" or "DESTRUCTIVE MIGRATION DETECTED" error, **do NOT** bypass it on your own (no `git rebase`, no `--skip-freshness-check`, no `--allow-destructive`). Surface the error to the human operator and wait for their explicit confirmation. See the [Branch freshness](#branch-freshness-check) and [Destructive migrations](#destructive-migrations-drop-column--drop-table) sections below.
 
+The proxy and migration job apply the packaged `migrations/*/migration.sql` files in directory-name order through psycopg. They share the PostgreSQL advisory lock and `_prisma_migrations` ledger with Prisma, so an upgrade continues from existing history. Set `DIRECT_URL` to the writer when using a transaction pooler. The `schema` parameter on `DATABASE_URL` selects the target schema.
+
+Prisma still provides schema diffs for migration authoring, verified baselines, and the legacy resolver. The explicit `--use_prisma_db_push` option also uses Prisma.
+
 ## Step 0: Sync All `schema.prisma` Files
 
 Before doing anything else, make sure all `schema.prisma` files in the repo are in sync. There are multiple copies that must match:
