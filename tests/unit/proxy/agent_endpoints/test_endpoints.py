@@ -1874,10 +1874,11 @@ def test_okta_registration_exercises_real_jwt_issuer_opt_in_without_stubbing(mon
     monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(issuers=issuers))
     monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": True})
 
-    # Opted-in Okta issuer in autonomous mode passes real issuer validation without stubbing _okta_agent_issuers
-    agent_endpoints._validate_managed_identity_request(
-        {"identity": {"provider": "okta", "issuer": opted_in, "client_id": "0oa1"}, "execution_mode": "autonomous"}
-    )
+    # Opted-in Okta issuer in autonomous or delegated mode passes real issuer validation without stubbing _okta_agent_issuers
+    for mode in ("autonomous", "delegated", "both"):
+        agent_endpoints._validate_managed_identity_request(
+            {"identity": {"provider": "okta", "issuer": opted_in, "client_id": "0oa1"}, "execution_mode": mode}
+        )
 
     # Trusted Okta issuer that did not opt in with agent_identity_provider: okta is rejected via POST /v1/agents
     not_opted_resp: Final = client.post(
@@ -1890,17 +1891,4 @@ def test_okta_registration_exercises_real_jwt_issuer_opt_in_without_stubbing(mon
     )
     assert not_opted_resp.status_code == 400, not_opted_resp.text
     assert "agent_identity_provider: okta first" in not_opted_resp.text
-
-    # Opted-in Okta issuer in delegated mode is rejected before DB create via POST /v1/agents
-    delegated_resp: Final = client.post(
-        "/v1/agents",
-        json={
-            "agent_name": "okta-delegated",
-            "agent_card_params": {},
-            "execution_mode": "delegated",
-            "identity": {"provider": "okta", "issuer": opted_in, "client_id": "0oa1"},
-        },
-    )
-    assert delegated_resp.status_code == 400, delegated_resp.text
-    assert "autonomous mode only" in delegated_resp.text
     database.db.litellm_agentstable.create.assert_not_called()
