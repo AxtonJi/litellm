@@ -159,5 +159,18 @@ describe("agent identity configuration", () => {
     it("clears an Okta binding when the admin picks no provider", () => {
       expect(buildIdentityParams({ identity_provider: "none" }, stored)).toEqual({ identity: null });
     });
+    it("preserves an existing workload_principal_id across dashboard edits", () => {
+      const boundWithWlp = { ...stored, workload_principal_id: "wlp1realagentid" };
+      const formValues = parseIdentityForForm({ identity: boundWithWlp, execution_mode: "delegated", enabled: true });
+      const payload = withAgentIdentity({ agent_name: "okta-agent" }, formValues, { identity: boundWithWlp });
+      expect(payload).toMatchObject({
+        identity: {
+          provider: "okta",
+          issuer: okta.issuer,
+          client_id: okta.client_id,
+          workload_principal_id: "wlp1realagentid",
+        },
+      });
+    });
   });
 });
